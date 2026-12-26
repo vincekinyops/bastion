@@ -6,6 +6,9 @@ export class Sound {
   private ctx: AudioContext | null = null;
   private out: GainNode | null = null;
   private noise: AudioBuffer | null = null;
+  private film: MediaStreamAudioDestinationNode | null = null;
+  private wet: GainNode | null = null;
+  private raining = false;
   private readonly lastAt = new Map<string, number>();
 
   /** Browsers only allow sound after a click or a key. */
@@ -14,14 +17,36 @@ export class Sound {
       this.ctx = new AudioContext();
       const limit = this.ctx.createDynamicsCompressor();
       limit.connect(this.ctx.destination);
+      this.film = this.ctx.createMediaStreamDestination();
+      limit.connect(this.film);
       this.out = this.ctx.createGain();
       this.out.gain.value = this.muted ? 0 : 0.5;
       this.out.connect(limit);
       this.noise = this.ctx.createBuffer(1, this.ctx.sampleRate, this.ctx.sampleRate);
       const d = this.noise.getChannelData(0);
       for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.noise;
+      src.loop = true;
+      const f = this.ctx.createBiquadFilter();
+      f.type = 'highpass';
+      f.frequency.value = 1500;
+      this.wet = this.ctx.createGain();
+      this.wet.gain.value = this.raining ? 0.035 : 0;
+      src.connect(f).connect(this.wet).connect(this.out);
+      src.start();
     }
     if (this.ctx.state === 'suspended') void this.ctx.resume();
+  }
+
+  rain(on: boolean) {
+    this.raining = on;
+    if (this.wet && this.ctx) this.wet.gain.setTargetAtTime(on ? 0.035 : 0, this.ctx.currentTime, 0.4);
+  }
+
+  /** The sound for a video. */
+  track(): MediaStreamTrack | null {
+    return this.film?.stream.getAudioTracks()[0] ?? null;
   }
 
   setMuted(muted: boolean) {

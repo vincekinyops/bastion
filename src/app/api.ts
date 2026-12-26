@@ -7,6 +7,8 @@ export interface SavedBattle {
   attacker: Blueprint;
   seed: number;
   strict: boolean;
+  /** Only when the castle did not have to hold for the usual ten minutes. */
+  seconds?: number;
   version: number;
   winner: string;
 }
@@ -71,7 +73,7 @@ export async function saveBattle(b: SavedBattle, result: BattleResult): Promise<
     const [d, a] = await Promise.all([call('/api/blueprints', b.defender), call('/api/blueprints', b.attacker)]) as { id: string }[];
     const { id } = (await call('/api/battles', {
       defenderId: d.id, attackerId: a.id, seed: b.seed, strict: b.strict, version: b.version, winner: b.winner,
-      stats: { seconds: result.seconds, left: result.left, wallsDestroyed: result.wallsDestroyed },
+      stats: { length: b.seconds, seconds: result.seconds, left: result.left, wallsDestroyed: result.wallsDestroyed },
     })) as { id: string };
     return { id, local: false };
   } catch (err) {
@@ -86,5 +88,6 @@ export async function loadBattle(id: string): Promise<SavedBattle> {
   const a = checkBlueprint(raw.attacker);
   if (!d.ok) throw new Error(d.error);
   if (!a.ok) throw new Error(a.error);
-  return { defender: d.bp, attacker: a.bp, seed: raw.seed >>> 0, strict: raw.strict !== false, version: raw.version, winner: raw.winner };
+  const seconds = Number.isInteger(raw.seconds) ? Math.min(3600, Math.max(30, raw.seconds!)) : undefined;
+  return { seconds, defender: d.bp, attacker: a.bp, seed: raw.seed >>> 0, strict: raw.strict !== false, version: raw.version, winner: raw.winner };
 }

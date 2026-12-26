@@ -54,6 +54,7 @@ button.main { background: var(--gold); border-color: var(--gold); color: #1c1605
 .tool i { width: 14px; height: 14px; margin: 3px 5px; border-radius: 3px; flex: none; }
 .tool span { flex: 1; }
 .tool small { color: var(--dim); font-variant-numeric: tabular-nums; }
+.tool em { margin-right: 10px; font-style: normal; color: var(--gold); }
 .sign { width: 24px; height: 24px; flex: none; display: block; border-radius: 5px; background: #3b4754; }
 .slim { flex: 1; }
 .row { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -66,6 +67,22 @@ button.main { background: var(--gold); border-color: var(--gold); color: #1c1605
 .switch small { display: block; color: var(--dim); }
 .side .chosen { gap: 6px; padding: 10px; border: 1px solid var(--gold); border-radius: 8px; }
 .chosen p { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
+.orders { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.orders button { padding: 5px 6px; font-size: 13px; white-space: normal; }
+.brief header { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.side .brief { gap: 8px; }
+.brief ul, .earned ul { list-style: none; padding: 0; display: grid; gap: 3px; }
+.brief li::before, .earned li::before { content: '☆'; margin-right: 7px; color: var(--gold); }
+.earned { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--gold); border-radius: 8px; }
+.earned li { color: var(--dim); }
+.earned li.yes { color: var(--text); }
+.earned li.yes::before { content: '★'; }
+.stars { color: var(--gold); letter-spacing: 1px; white-space: nowrap; }
+.stars i { font-style: normal; color: #46535f; }
+.missions { display: grid; gap: 8px; }
+.missions button { display: grid; gap: 3px; padding: 9px 12px; text-align: left; white-space: normal; }
+.missions button > span { display: flex; justify-content: space-between; gap: 10px; }
+.missions small { color: var(--dim); }
 .signs { display: flex; gap: 6px; }
 .signs button { flex: 1; padding: 4px; display: grid; place-items: center; }
 
@@ -86,7 +103,13 @@ button.main { background: var(--gold); border-color: var(--gold); color: #1c1605
 .time { display: grid; align-content: start; justify-items: center; min-width: 96px; }
 .time b { font-size: 24px; line-height: 1.2; }
 .time span + b { font-size: 18px; }
-.tools { display: flex; gap: 8px; }
+.meters { display: flex; gap: 18px; min-width: 96px; justify-content: center; }
+.meter { display: grid; justify-items: center; align-content: start; }
+.meter b { font-size: 18px; line-height: 1.2; }
+.meter.overdrawn b { color: #ff8a75; }
+.tools { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.back { position: absolute; right: 14px; bottom: 12px; opacity: 0.3; background: rgb(12 17 22 / 0.7); transition: opacity 0.2s; }
+.back:hover, .back:focus-visible { opacity: 1; }
 
 .bar { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 8px; padding: 8px 10px; }
 .fps { min-width: 56px; text-align: right; font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; }

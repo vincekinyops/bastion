@@ -2,12 +2,12 @@
 // Only + - * / and Math.sqrt/floor in here: sin, pow and hypot may differ between browsers.
 import {
   ARROW_MISS, ATT, BATTLE_SECONDS, BLOCKS, BY_COLLAPSE, BY_SPIKES, CAPTURE_SECONDS, DECK, DEF, DT, G, HZ, KEEP, KEEP_TILE,
-  MAP_H, MAP_W, S, SOURCES, SQUAD_SIZE, STRUCT_HP, TILES, U, UNITS, WATER, WOODEN, type MapId, type Role,
+  MAP_H, MAP_W, O, S, SHUT, SOURCES, SQUAD_SIZE, STRUCT_HP, TILES, U, UNITS, WATER, WOODEN, kindOf, orderOf, type MapId, type Role,
 } from './config';
 import { structOf, type Blueprint, type Draft } from './blueprint';
 import { FlowField } from './flow';
 import { mulberry32 } from './rng';
-import { groundWith } from './terrain';
+import { groundWith, heightsOf } from './terrain';
 
 export interface BattleSetup {
   map: MapId;
@@ -16,6 +16,8 @@ export interface BattleSetup {
   seed: number;
   /** On: every wall stops every shot. Off: trebuchets may arc over wood walls. */
   strict: boolean;
+  /** How long the castle has to hold. Ten minutes unless a mission says otherwise. */
+  seconds?: number;
 }
 
 export interface BattleResult {
@@ -44,11 +46,11 @@ export const SHOT_STRIDE = 8;
 export const TILE_STRIDE = 4;
 export const EVENT_STRIDE = 4;
 
-const enum St { Idle, Move, Fight, Set }
+const enum St { Idle, Move, Fight, Set, Flee }
 const enum See { Any, Shot, Contact, Walk }
 const enum Hit { Melee, Arrow, Heavy, Fire, Trap }
 /** What a ray stops at. */
-const enum Ray { Shot, OverWood, Walk }
+const enum Ray { Shot, OverWood, Walk, Rock }
 
 const CELL = 4;
 const CW = MAP_W / CELL;
@@ -60,12 +62,15 @@ const BARB_WINDUP = 1.5;
 
 const wallCost = new Uint8Array(16);
 const gateCost = new Uint8Array(16);
-wallCost[S.WOOD] = 45; wallCost[S.GATE] = 115; wallCost[S.STONE] = 135; wallCost[S.TOWER] = 205;
+wallCost[S.WOOD] = 45; wallCost[S.GATE] = 115; wallCost[S.STONE] = 135; wallCost[S.TOWER] = 205; wallCost[S.LIFTED] = 100;
 // Rams and carts look for the gate.
-gateCost[S.WOOD] = 45; gateCost[S.GATE] = 50; gateCost[S.STONE] = 150; gateCost[S.TOWER] = 205;
+gateCost[S.WOOD] = 45; gateCost[S.GATE] = 50; gateCost[S.STONE] = 150; gateCost[S.TOWER] = 205; gateCost[S.LIFTED] = 50;
 /** How well plain soldiers chop at each structure. */
 const chop = new Float64Array(16);
-chop[S.WOOD] = 0.3; chop[S.GATE] = 0.09; chop[S.STONE] = 0.05; chop[S.TOWER] = 0.05;
+chop[S.WOOD] = 0.3; chop[S.GATE] = 0.09; chop[S.STONE] = 0.05; chop[S.TOWER] = 0.05; chop[S.LIFTED] = 0.12;
+/** Seconds a battle order can hold troops back at most. */
+const WAIT_SECONDS = 60;
+const BREACH_SECONDS = 240;
 
 export class Sim {
   readonly n: number;
@@ -106,6 +111,18 @@ export class Sim {
   private readonly homeY: Float64Array;
   private readonly crowd: Int32Array;
   private readonly crowdWas: Int32Array;
+  private readonly order: Uint8Array;
+  /** 100 is calm. At 0 the squad runs. */
+  private readonly morale: Float64Array;
+  /** Ticks left of running away. */
+  private readonly flee: Int32Array;
+  private readonly length: number;
+
+  private readonly high: Float32Array;
+  private readonly hilly: boolean;
+  private readonly rocky: boolean;
+  /** Extra path cost where the ground is steep. */
+  private readonly steep = new Uint8Array(TILES);
 
   private readonly heads = [new Int32Array(CW * CH), new Int32Array(CW * CH)];
   private readonly link: Int32Array;
@@ -114,6 +131,16 @@ export class Sim {
   private readonly heavy = new FlowField();
   private readonly raft = new FlowField();
   private readonly home = new FlowField();
+  /** Round the north and round the south, only worked out when somebody is ordered there. */
+  private readonly wings: { field: FlowField; goal: number; used: boolean }[] = [];
+  /** Back to the attackers' camp, for squads that lost their nerve. */
+  private readonly camp = new FlowField();
+  private campTile = 0;
+  private campDirty = true;
+  /** Out to the foremost attackers, for defenders told to charge. */
+  private readonly sally = new FlowField();
+  private charging = false;
+  private readonly draws: { tiles: number[]; x: number; y: number; up: boolean; quiet: number }[] = [];
   private flowDirty = true;
   private flowAt = 0;
 
@@ -126,6 +153,7 @@ export class Sim {
   private rally = -1;
   private rallyUntil = 0;
   private breachAt = -1000;
+  private breached = false;
   private hitX = 0;
   private hitY = 0;
 
@@ -168,6 +196,17 @@ export class Sim {
     this.strict = setup.strict;
     this.struct = structOf(setup.defender);
     this.ground = groundWith(setup.map, this.struct);
+    this.length = setup.seconds ?? BATTLE_SECONDS;
+    this.high = heightsOf(setup.map);
+    this.hilly = this.high.some((h) => h > 0);
+    this.rocky = this.ground.includes(G.ROCK);
+    if (this.hilly) {
+      for (let t = MAP_W; t < TILES - MAP_W; t++) {
+        const dx = this.high[t + 1] - this.high[t - 1];
+        const dy = this.high[t + MAP_W] - this.high[t - MAP_W];
+        this.steep[t] = Math.min(6, Math.floor(Math.sqrt(dx * dx + dy * dy) * 5));
+      }
+    }
     for (let t = 0; t < TILES; t++) this.shp[t] = STRUCT_HP[this.struct[t]];
 
     const n = [setup.defender, setup.attacker].reduce((k, b) => k + (b.squads.length + b.weapons.length) / 2, 0);
@@ -196,15 +235,19 @@ export class Sim {
     this.crowd = new Int32Array(n);
     this.crowdWas = new Int32Array(n);
     this.link = new Int32Array(n);
+    this.order = new Uint8Array(n);
+    this.morale = new Float64Array(n).fill(100);
+    this.flee = new Int32Array(n);
 
     let i = 0;
     for (const [side, bp] of [[DEF, setup.defender], [ATT, setup.attacker]] as const) {
       for (const list of [bp.squads, bp.weapons]) {
         for (let k = 0; k < list.length; k += 2, i++) {
-          const unit = UNITS[list[k]];
+          const unit = UNITS[kindOf(list[k])];
           const tile = list[k + 1];
           const loose = unit.soldier ? 0.6 : 0;
           this.type[i] = unit.id;
+          this.order[i] = orderOf(list[k]);
           this.side[i] = side;
           this.x[i] = this.homeX[i] = (tile % MAP_W) + 0.5 + (this.rnd() - 0.5) * loose;
           this.y[i] = this.homeY[i] = ((tile / MAP_W) | 0) + 0.5 + (this.rnd() - 0.5) * loose;
@@ -220,7 +263,83 @@ export class Sim {
     }
     this.count[DEF] = this.start[DEF];
     this.count[ATT] = this.start[ATT];
+    this.charging = this.order.includes(O.CHARGE);
+    this.findDraws();
+    this.findCamp();
     this.findPaths();
+    this.findWings();
+  }
+
+  // ---------- Before the first tick ----------
+  /** Drawbridge tiles that touch are one bridge. */
+  private findDraws() {
+    const seen = new Uint8Array(TILES);
+    for (let t = 0; t < TILES; t++) {
+      if (this.struct[t] !== S.DRAW || seen[t]) continue;
+      const tiles = [t];
+      seen[t] = 1;
+      for (let k = 0; k < tiles.length; k++) {
+        for (const n of [tiles[k] - 1, tiles[k] + 1, tiles[k] - MAP_W, tiles[k] + MAP_W]) {
+          if (n < 0 || n >= TILES || seen[n] || this.struct[n] !== S.DRAW) continue;
+          seen[n] = 1;
+          tiles.push(n);
+        }
+      }
+      let x = 0;
+      let y = 0;
+      for (const c of tiles) {
+        x += (c % MAP_W) + 0.5;
+        y += ((c / MAP_W) | 0) + 0.5;
+      }
+      this.draws.push({ tiles, x: x / tiles.length, y: y / tiles.length, up: false, quiet: 0 });
+    }
+  }
+
+  /** The nearest tile to a point that troops can stand on. */
+  private openTile(x: number, y: number, ok: (t: number) => boolean): number {
+    let best = Infinity;
+    let found = -1;
+    for (let t = 0; t < TILES; t++) {
+      const dx = (t % MAP_W) - x;
+      const dy = ((t / MAP_W) | 0) - y;
+      const d = dx * dx + dy * dy;
+      if (d < best && !this.waterAt(t) && this.ground[t] !== G.ROCK && !BLOCKS[this.struct[t]] && ok(t)) {
+        best = d;
+        found = t;
+      }
+    }
+    return found;
+  }
+
+  private findCamp() {
+    let x = 0;
+    let y = 0;
+    let n = 0;
+    for (let i = 0; i < this.n; i++) {
+      if (this.side[i] !== ATT) continue;
+      x += this.homeX[i];
+      y += this.homeY[i];
+      n++;
+    }
+    this.campTile = Math.max(0, this.openTile(n ? x / n : 30, n ? y / n : 60, () => true));
+  }
+
+  private findWings() {
+    for (const [order, dy] of [[O.NORTH, -38], [O.SOUTH, 38]] as const) {
+      const used = this.order.includes(order);
+      // Only a spot that can be reached: on some maps that side is all sea or rock.
+      const goal = used ? this.openTile(KEEP.x - 6, KEEP.y + dy, (t) => this.foot.dist[t] < 60000 && (((t / MAP_W) | 0) - KEEP.y) * dy > 0) : -1;
+      this.wings.push({ field: new FlowField(), goal, used: goal >= 0 });
+    }
+    this.fillWings();
+  }
+
+  private fillWings() {
+    for (const w of this.wings) {
+      if (!w.used) continue;
+      w.field.cost.set(this.foot.cost);
+      w.field.compute(w.goal);
+    }
   }
 
   // ---------- One tick ----------
@@ -234,6 +353,8 @@ export class Sim {
     for (let i = 0; i < this.n; i++) if (this.alive[i] > 0) this.act(i);
     this.stepShots();
     if (this.tick % 4 === 0) this.stepFires();
+    if (this.tick % 10 === 0 && this.draws.length) this.stepDraws();
+    if (this.charging && this.tick % 40 === 1) this.aimSally();
     this.score();
   }
 
@@ -257,8 +378,15 @@ export class Sim {
       const s = struct[t];
       const g = ground[t];
       const deck = DECK[s] === 1;
+      if (g === G.ROCK) {
+        foot.cost[t] = heavy.cost[t] = home.cost[t] = raft.cost[t] = 0;
+        continue;
+      }
       if (WATER[g] && !deck) {
-        foot.cost[t] = heavy.cost[t] = home.cost[t] = 0;
+        // A raised drawbridge is a gate that has to be hacked loose.
+        foot.cost[t] = wallCost[s];
+        heavy.cost[t] = gateCost[s];
+        home.cost[t] = 0;
         raft.cost[t] = 40;
         continue;
       }
@@ -270,13 +398,17 @@ export class Sim {
         continue;
       }
       const wet = g === G.FORD && !deck;
-      foot.cost[t] = raft.cost[t] = home.cost[t] = wet ? 11 : s === S.RUBBLE ? 7 : 5;
-      heavy.cost[t] = wet ? 16 : s === S.RUBBLE ? 8 : 5;
+      const up = this.steep[t];
+      home.cost[t] = (wet ? 11 : s === S.RUBBLE ? 7 : 5) + up;
+      foot.cost[t] = raft.cost[t] = home.cost[t] + (s === S.TAR ? 3 : s === S.BARRICADE ? 6 : 0);
+      heavy.cost[t] = (wet ? 16 : s === S.RUBBLE ? 8 : 5) + up * 2;
     }
     foot.compute(KEEP_TILE);
     heavy.compute(KEEP_TILE);
     raft.compute(KEEP_TILE);
     home.compute(KEEP_TILE);
+    this.campDirty = true;
+    this.fillWings();
   }
 
   private score() {
@@ -308,7 +440,7 @@ export class Sim {
     if (att === 0) this.finish('defender', 'The attackers were wiped out.');
     else if (def === 0) this.finish('attacker', 'The garrison was wiped out.');
     else if (this.capture >= CAPTURE_SECONDS) this.finish('attacker', 'The keep was captured.');
-    else if (this.tick >= BATTLE_SECONDS * HZ) this.finish('defender', 'The castle held until time ran out.');
+    else if (this.tick >= this.length * HZ) this.finish('defender', 'The castle held until time ran out.');
   }
 
   private finish(winner: Role, reason: string) {
@@ -339,7 +471,7 @@ export class Sim {
   }
 
   private canEnter(i: number, t: number): boolean {
-    if (this.waterAt(t)) return false;
+    if (this.waterAt(t) || this.ground[t] === G.ROCK) return false;
     const s = this.struct[t];
     if (!BLOCKS[s]) return true;
     if (this.side[i] === DEF) return s === S.GATE;
@@ -366,7 +498,8 @@ export class Sim {
       const c = ty * MAP_W + tx;
       if (c !== skipA && c !== skipB) {
         const s = this.struct[c];
-        const stops = mode === Ray.Walk ? BLOCKS[s] === 1 || this.waterAt(c)
+        const stops = this.ground[c] === G.ROCK || mode === Ray.Rock ? this.ground[c] === G.ROCK
+          : mode === Ray.Walk ? BLOCKS[s] === 1 || this.waterAt(c)
           : mode === Ray.OverWood ? BLOCKS[s] === 1 && s !== S.WOOD
           : BLOCKS[s] === 1;
         if (stops) {
@@ -398,9 +531,9 @@ export class Sim {
   }
 
   private canSee(i: number, j: number): boolean {
-    if (this.elev[i]) return true;
+    if (this.elev[i] && !this.rocky) return true;
     return this.ray(this.x[i], this.y[i], this.x[j], this.y[j],
-      this.tileAt(this.x[i], this.y[i]), this.tileAt(this.x[j], this.y[j]), Ray.Shot) < 0;
+      this.tileAt(this.x[i], this.y[i]), this.tileAt(this.x[j], this.y[j]), this.elev[i] ? Ray.Rock : Ray.Shot) < 0;
   }
 
   /** Close enough to trade blows, with no wall in between. Troops on a wall can only be hit by troops on a wall. */
@@ -410,7 +543,17 @@ export class Sim {
     return this.canSee(i, j);
   }
 
+  /** Shooting downhill carries further, uphill less far. */
+  private carry(i: number, j: number): number {
+    if (!this.hilly) return 0;
+    const drop = this.high[this.tileAt(this.x[i], this.y[i])] - this.high[this.tileAt(this.x[j], this.y[j])];
+    return Math.min(5, Math.max(-3, drop * 0.9));
+  }
+
   private nearest(i: number, range: number, min: number, see: See): number {
+    const lifted = this.hilly && see === See.Shot;
+    const reach = range;
+    if (lifted) range += 5;
     const x = this.x[i];
     const y = this.y[i];
     const h = this.heads[1 - this.side[i]];
@@ -426,6 +569,10 @@ export class Sim {
           if (this.alive[j] <= 0) continue;
           const d = this.dist2(i, j);
           if (d >= best || d < min * min) continue;
+          if (lifted) {
+            const far = reach + this.carry(i, j);
+            if (d > far * far) continue;
+          }
           if (see === See.Shot && !this.canSee(i, j)) continue;
           if (see === See.Contact && !this.canTouch(i, j)) continue;
           if (see === See.Walk && (this.elev[j] || this.ray(x, y, this.x[j], this.y[j], this.tileAt(x, y), -1, Ray.Walk) >= 0)) continue;
@@ -451,6 +598,7 @@ export class Sim {
     } else if (kind === Hit.Trap && unit.id === U.BARBARIAN) {
       dmg *= 1.6;
     }
+    if (this.flee[j] > 0 && kind === Hit.Melee) dmg *= 1.3;
     this.hp[j] -= dmg;
     const was = this.alive[j];
     const now = this.hp[j] <= 0 ? 0 : unit.soldier ? Math.min(was, Math.ceil(this.hp[j] / unit.hp)) : 1;
@@ -460,6 +608,8 @@ export class Sim {
     if (unit.soldier) {
       this.losses[side][unit.id] += was - now;
       this.kills[1 - side][by] += was - now;
+      this.shake(j, (was - now) * 8);
+      if (now === 0) this.dread(j);
     }
     if (now === 0) {
       if (!unit.soldier) {
@@ -467,6 +617,32 @@ export class Sim {
         this.emit(Ev.Destroyed, this.x[j], this.y[j], 1);
       }
       this.unlatch(j);
+    }
+  }
+
+  /** Losses eat at a squad's nerve. */
+  private shake(j: number, by: number) {
+    this.morale[j] -= by * UNITS[this.type[j]].nerve;
+    if (this.morale[j] > 0 || this.flee[j] > 0 || this.alive[j] <= 0 || this.post[j]) return;
+    const dx = this.x[j] - KEEP.x;
+    const dy = this.y[j] - KEEP.y;
+    // Defenders around the keep have nowhere left to run.
+    if (this.side[j] === DEF && dx * dx + dy * dy < 144) return;
+    this.flee[j] = Math.floor((6 + this.rnd() * 4) * HZ);
+    this.foe[j] = this.chase[j] = this.tgt[j] = -1;
+  }
+
+  /** Seeing a whole squad die shakes the ones next to it. */
+  private dread(j: number) {
+    const h = this.heads[this.side[j]];
+    const cx = (this.x[j] / CELL) | 0;
+    const cy = (this.y[j] / CELL) | 0;
+    for (let y = Math.max(0, cy - 1); y <= Math.min(CH - 1, cy + 1); y++) {
+      for (let x = Math.max(0, cx - 1); x <= Math.min(CW - 1, cx + 1); x++) {
+        for (let k = h[y * CW + x]; k >= 0; k = this.link[k]) {
+          if (k !== j && this.alive[k] > 0 && UNITS[this.type[k]].soldier && this.dist2(j, k) < 20) this.shake(k, 6);
+        }
+      }
     }
   }
 
@@ -514,12 +690,19 @@ export class Sim {
       this.wallsDestroyed++;
       this.emit(Ev.Destroyed, x, y, s === S.TOWER || s === S.GATE ? 3 : 2);
       if (this.tick - this.breachAt > 8 * HZ) this.emit(Ev.Breach, x, y, 1);
+      this.breached = true;
       this.breachAt = this.tick;
       this.rally = t;
       this.rallyUntil = this.tick + 30 * HZ;
+    } else if (s === S.LIFTED) {
+      // The chains give way and the bridge crashes down for good.
+      this.struct[t] = S.BRIDGE;
+      this.shp[t] = STRUCT_HP[S.BRIDGE] * 0.6;
+      this.breached = true;
+      this.emit(Ev.Destroyed, x, y, 2);
     } else {
       this.struct[t] = S.NONE;
-      if (s !== S.SPIKES) {
+      if (s !== S.SPIKES && s !== S.BARRICADE) {
         this.bridgesDestroyed++;
         this.emit(Ev.Drowned, x, y, 1);
       }
@@ -527,19 +710,72 @@ export class Sim {
   }
 
   private ignite(t: number, seconds: number, by: number) {
-    if (!WOODEN[this.struct[t]]) return;
+    if (!this.burns(t)) return;
     if (this.fireLeft[t] <= 0) this.fires.push(t);
     this.fireLeft[t] = Math.max(this.fireLeft[t], seconds * HZ);
     this.fireBy[t] = by;
     this.touch(t);
   }
 
+  private burns(t: number) {
+    return WOODEN[this.struct[t]] === 1 || this.struct[t] === S.TAR;
+  }
+
+  /** Drawbridges go up when attackers come near, unless somebody is standing on them, and down again when it is quiet. */
+  private stepDraws() {
+    for (const b of this.draws) {
+      let near = Infinity;
+      let load = false;
+      for (let i = 0; i < this.n; i++) {
+        if (this.alive[i] <= 0) continue;
+        const dx = this.x[i] - b.x;
+        const dy = this.y[i] - b.y;
+        const d = dx * dx + dy * dy;
+        if (this.side[i] === ATT) near = Math.min(near, d);
+        if (d < 60 && b.tiles.includes(this.tileAt(this.x[i], this.y[i]))) load = true;
+      }
+      b.quiet = near > 13 * 13 ? b.quiet + 1 : 0;
+      const up = b.up ? b.quiet < 12 : near < 9 * 9 && !load;
+      if (up === b.up) continue;
+      b.up = up;
+      let moved = false;
+      for (const t of b.tiles) {
+        if (this.struct[t] !== (up ? S.DRAW : S.LIFTED)) continue;
+        this.struct[t] = up ? S.LIFTED : S.DRAW;
+        this.touch(t);
+        moved = true;
+      }
+      if (!moved) continue;
+      this.flowDirty = true;
+      this.emit(Ev.Built, b.x, b.y, 1);
+    }
+  }
+
+  /** Where charging defenders run to: the attackers closest to the keep. */
+  private aimSally() {
+    let best = Infinity;
+    let goal = -1;
+    for (let i = 0; i < this.n; i++) {
+      if (this.side[i] !== ATT || this.alive[i] <= 0 || !UNITS[this.type[i]].soldier || this.elev[i]) continue;
+      const dx = this.x[i] - KEEP.x;
+      const dy = this.y[i] - KEEP.y;
+      if (dx * dx + dy * dy >= best) continue;
+      best = dx * dx + dy * dy;
+      goal = this.tileAt(this.x[i], this.y[i]);
+    }
+    if (goal < 0) return;
+    this.sally.cost.set(this.home.cost);
+    this.sally.compute(goal);
+  }
+
   private stepFires() {
     const step = 4 * DT;
     for (let k = 0; k < this.fires.length; ) {
       const t = this.fires[k];
-      if (this.fireLeft[t] <= 0 || !WOODEN[this.struct[t]]) {
+      if (this.fireLeft[t] <= 0 || !this.burns(t)) {
         this.fireLeft[t] = 0;
+        // Tar burns once and is gone.
+        if (this.struct[t] === S.TAR) this.struct[t] = S.NONE;
         this.touch(t);
         this.fires[k] = this.fires[this.fires.length - 1];
         this.fires.pop();
@@ -548,7 +784,11 @@ export class Sim {
       const wet = WATER[this.ground[t]] || this.ground[t] === G.FORD;
       this.fireLeft[t] -= 4;
       this.hurtStruct(t, 32 * step * (wet ? 0.3 : 1));
-      if (!wet && this.rnd() < 0.02) {
+      if (this.struct[t] === S.TAR) {
+        for (const to of [t - 1, t + 1, t - MAP_W, t + MAP_W]) {
+          if (to >= 0 && to < TILES && this.struct[to] === S.TAR && this.fireLeft[to] <= 0 && this.rnd() < 0.3) this.ignite(to, 12, this.fireBy[t]);
+        }
+      } else if (!wet && this.rnd() < 0.02) {
         const x = t % MAP_W;
         const pick = Math.floor(this.rnd() * 4);
         const to = pick === 0 && x > 0 ? t - 1 : pick === 1 && x < MAP_W - 1 ? t + 1 : pick === 2 ? t - MAP_W : t + MAP_W;
@@ -639,19 +879,29 @@ export class Sim {
     let speed = UNITS[type].speed * pace * DT;
     if (wet) speed *= type === U.VIKING ? 0.75 : 0.45;
     if (this.climb[here] > 0 && BLOCKS[this.struct[here]]) speed *= 0.4;
+    let mired = false;
+    if (this.side[i] === ATT && (this.struct[here] === S.TAR || this.struct[here] === S.BARRICADE)) {
+      speed *= this.struct[here] === S.TAR ? 0.5 : 0.3;
+      mired = true;
+    }
+    if (this.hilly) {
+      const tx1 = Math.min(MAP_W - 1, Math.max(0, Math.floor(x + vx)));
+      const ty1 = Math.min(MAP_H - 1, Math.max(0, Math.floor(y + vy)));
+      speed *= 1 - Math.min(0.45, Math.max(-0.12, this.high[ty1 * MAP_W + tx1] - this.high[here]));
+    }
     speed = Math.min(speed, Math.max(d, 0.02));
     const nx = Math.min(MAP_W - 0.1, Math.max(0.1, x + vx * speed));
     const ny = Math.min(MAP_H - 0.1, Math.max(0.1, y + vy * speed));
     // Caught inside something that closed up: let it walk out.
     const stuck = !this.canEnter(i, here);
-    const ok = (t: number) => t === here || this.canEnter(i, t) || (stuck && !this.waterAt(t));
+    const ok = (t: number) => t === here || this.canEnter(i, t) || (stuck && !this.waterAt(t) && this.ground[t] !== G.ROCK);
     if (ok(this.tileAt(nx, ny))) {
       this.x[i] = nx;
       this.y[i] = ny;
     } else if (ok(this.tileAt(nx, y))) this.x[i] = nx;
     else if (ok(this.tileAt(x, ny))) this.y[i] = ny;
     this.state[i] = St.Move;
-    this.run[i] = wet ? 0 : this.run[i] + 1;
+    this.run[i] = wet || mired ? 0 : this.run[i] + 1;
   }
 
   /** Follow a field one step. Returns the wall in the way, if there is one. */
@@ -669,7 +919,7 @@ export class Sim {
       this.state[i] = St.Idle;
       return -1;
     }
-    if (BLOCKS[this.struct[to]] && !this.canEnter(i, to)) return to;
+    if (SHUT[this.struct[to]] && !this.canEnter(i, to)) return to;
     const loose = UNITS[this.type[i]].soldier ? 0.55 : 0.2;
     this.walk(i, (to % MAP_W) + 0.5 + (((i * 7) % 11) / 10 - 0.5) * loose, ((to / MAP_W) | 0) + 0.5 + (((i * 5) % 13) / 12 - 0.5) * loose, 1);
     return -1;
@@ -707,6 +957,11 @@ export class Sim {
       this.hurt(i, perSecond * DT * (wet ? 0.3 : 1), this.burnBy[i], Hit.Fire);
       if (this.alive[i] <= 0) return;
     }
+    if (this.struct[here] === S.TAR && this.fireLeft[here] > 0) {
+      this.hurt(i, unit.soldier ? 14 * this.alive[i] * DT : 60 * DT, this.fireBy[here], Hit.Fire);
+      if (this.alive[i] <= 0) return;
+    }
+    if (this.struct[here] === S.BARRICADE && this.side[i] === ATT) this.hurtStruct(here, 45 * DT);
     if (this.struct[here] === S.SPIKES && this.side[i] === ATT) {
       this.hurt(i, unit.soldier ? 14 * unit.speed * Math.min(6, this.alive[i]) * DT : 25 * DT, BY_SPIKES, Hit.Trap);
       this.hurtStruct(here, 50 * DT);
@@ -723,6 +978,17 @@ export class Sim {
     const unit = UNITS[type];
     const att = this.side[i] === ATT;
     const beat = this.tick + i;
+    const order = this.order[i];
+
+    if (this.flee[i] > 0) {
+      this.flee[i]--;
+      if (this.flee[i] === 0) this.morale[i] = 45;
+      if (this.runAway(i, here, att)) return;
+      // Cornered: turn round and fight.
+      this.flee[i] = 0;
+      this.morale[i] = 30;
+    }
+    if (this.morale[i] < 100) this.morale[i] = Math.min(100, this.morale[i] + 2.5 * DT);
 
     let f = this.foe[i];
     if (f >= 0 && (this.alive[f] <= 0 || !this.canTouch(i, f))) f = -1;
@@ -739,7 +1005,8 @@ export class Sim {
       const high = this.elev[i] ? (this.struct[here] === S.TOWER ? 6 : 3) : 0;
       const range = unit.range + high;
       let t = this.tgt[i];
-      if (t >= 0 && (this.alive[t] <= 0 || this.dist2(i, t) > range * range || (beat % 10 === 0 && !this.canSee(i, t)))) t = -1;
+      const far = t >= 0 ? range + this.carry(i, t) : 0;
+      if (t >= 0 && (this.alive[t] <= 0 || this.dist2(i, t) > far * far || (beat % 10 === 0 && !this.canSee(i, t)))) t = -1;
       if (t < 0 && beat % 6 === 0) t = this.nearest(i, range, 0, See.Shot);
       this.tgt[i] = t;
       if (t >= 0) {
@@ -764,12 +1031,13 @@ export class Sim {
 
     // Go for someone close by.
     if (type !== U.ELF) {
-      if (beat % 8 === 0) this.chase[i] = this.nearest(i, att ? 4.5 : 9, 0, See.Walk);
+      const hold = order === O.HOLD;
+      if (beat % 8 === 0) this.chase[i] = this.nearest(i, att ? 4.5 : hold ? 3.5 : 9, 0, See.Walk);
       const c = this.chase[i];
       if (c >= 0 && this.alive[c] > 0 && !this.elev[c] && this.dist2(i, c) < 150) {
         const hx = this.x[c] - this.homeX[i];
         const hy = this.y[c] - this.homeY[i];
-        if (att || this.keepThreat || hx * hx + hy * hy < 16 * 16) {
+        if (att || order === O.CHARGE || (hold ? hx * hx + hy * hy < 12 : this.keepThreat || hx * hx + hy * hy < 16 * 16)) {
           this.walk(i, this.x[c], this.y[c], 1);
           return;
         }
@@ -778,6 +1046,7 @@ export class Sim {
     }
 
     if (att) {
+      if (order !== O.DEFAULT && this.ordered(i, here)) return;
       const kx = this.x[i] - (KEEP.x + 0.5);
       const ky = this.y[i] - (KEEP.y + 0.5);
       if (kx * kx + ky * ky < 6) {
@@ -788,14 +1057,59 @@ export class Sim {
       if (wall >= 0) this.hack(i, wall);
       return;
     }
+    if (order === O.CHARGE && this.sally.next(here) >= 0) {
+      this.march(i, here, this.sally);
+      return;
+    }
     this.defend(i, here);
+  }
+
+  /** Attackers with an order other than "attack". False once they are done with it. */
+  private ordered(i: number, here: number): boolean {
+    const order = this.order[i];
+    const hurt = this.hp[i] < UNITS[this.type[i]].hp * SQUAD_SIZE;
+    const done = order === O.WAIT ? hurt || this.tick >= WAIT_SECONDS * HZ
+      : order === O.BREACH ? hurt || this.breached || this.tick >= BREACH_SECONDS * HZ : false;
+    if (order === O.WAIT || order === O.BREACH) {
+      if (!done) {
+        this.state[i] = St.Idle;
+        return true;
+      }
+    } else {
+      const wing = this.wings[order === O.NORTH ? 0 : 1];
+      const dx = (wing.goal % MAP_W) + 0.5 - this.x[i];
+      const dy = ((wing.goal / MAP_W) | 0) + 0.5 - this.y[i];
+      if (wing.used && dx * dx + dy * dy > 49 && wing.field.next(here) >= 0) {
+        const wall = this.march(i, here, wing.field);
+        if (wall >= 0) this.hack(i, wall);
+        return true;
+      }
+    }
+    this.order[i] = O.DEFAULT;
+    return false;
+  }
+
+  /** Back to camp, or to the keep. False when there is no way out. */
+  private runAway(i: number, here: number, att: boolean): boolean {
+    if (att && this.campDirty) {
+      this.campDirty = false;
+      this.camp.cost.set(this.foot.cost);
+      this.camp.compute(this.campTile);
+    }
+    const field = att ? this.camp : this.home;
+    const to = field.next(here);
+    if (to < 0 || to === here || (SHUT[this.struct[to]] && !this.canEnter(i, to))) return false;
+    this.walk(i, (to % MAP_W) + 0.5, ((to / MAP_W) | 0) + 0.5, 1.25);
+    this.state[i] = St.Flee;
+    this.run[i] = 0;
+    return true;
   }
 
   /** Defenders on the ground: guard the keep, plug the newest breach, or go back to their place. */
   private defend(i: number, here: number) {
     const x = this.x[i];
     const y = this.y[i];
-    if (this.type[i] !== U.ELF) {
+    if (this.type[i] !== U.ELF && this.order[i] !== O.HOLD) {
       if (this.keepThreat) {
         const dx = x - (KEEP.x + 0.5);
         const dy = y - (KEEP.y + 0.5);
@@ -835,6 +1149,7 @@ export class Sim {
     // Only so many can get at one squad.
     if (this.crowdWas[j] > 5) dmg *= 5 / this.crowdWas[j];
     if (this.elev[i] && !this.elev[j]) dmg *= 0.5;
+    if (this.hilly) dmg *= 1 + Math.min(0.3, Math.max(-0.3, (this.high[here] - this.high[this.tileAt(this.x[j], this.y[j])]) * 0.25));
     if (!target.soldier) dmg *= type === U.BARBARIAN ? 1.5 : 0.8;
     if (type === U.BARBARIAN) {
       // The charge: one big hit after a good run on dry ground.
@@ -870,7 +1185,7 @@ export class Sim {
     for (let k = 0; k < 90; k++) {
       const n = this.foot.next(c);
       if (n < 0 || n === c) return -1;
-      if (BLOCKS[this.struct[n]] && !this.climb[n]) {
+      if (SHUT[this.struct[n]] && !this.climb[n]) {
         const dx = (n % MAP_W) + 0.5 - this.x[i];
         const dy = ((n / MAP_W) | 0) + 0.5 - this.y[i];
         return dx * dx + dy * dy <= range * range ? n : -1;
@@ -899,7 +1214,7 @@ export class Sim {
         const t = this.tgt[i];
         const wall = this.data[i];
         if (t >= 0 && this.alive[t] > 0) this.fireAt(i, t, -1);
-        else if (wall >= 0 && BLOCKS[this.struct[wall]]) this.fireAt(i, -1, wall);
+        else if (wall >= 0 && SHUT[this.struct[wall]]) this.fireAt(i, -1, wall);
         else {
           const inWay = this.march(i, here, this.heavy);
           if (inWay >= 0) this.fireAt(i, -1, inWay);
@@ -959,6 +1274,11 @@ export class Sim {
         }
         const wall = this.march(i, here, this.foot);
         if (wall < 0) return;
+        if (!BLOCKS[this.struct[wall]]) {
+          // Nothing to climb at a raised bridge: wait until it is down.
+          this.state[i] = St.Idle;
+          return;
+        }
         if (this.state[i] !== St.Fight) {
           // Two seconds to lower the ramp.
           this.state[i] = St.Fight;
@@ -1089,7 +1409,7 @@ export class Sim {
     const y = this.y[i];
     let tx = tile >= 0 ? (tile % MAP_W) + 0.5 : this.x[enemy];
     let ty = tile >= 0 ? ((tile / MAP_W) | 0) + 0.5 : this.y[enemy];
-    if (enemy >= 0 && this.state[enemy] === St.Move) {
+    if (enemy >= 0 && (this.state[enemy] === St.Move || this.state[enemy] === St.Flee)) {
       // Aim where they will be.
       const lead = (Math.sqrt(this.dist2(i, enemy)) / speed) * UNITS[this.type[enemy]].speed * 0.8;
       tx += this.dx[enemy] * lead;
@@ -1144,8 +1464,8 @@ export class Sim {
       const x1 = x0 + this.sux[k] * go;
       const y1 = y0 + this.suy[k] * go;
       const look = this.slook[k];
-      if (!this.sover[k]) {
-        const mode = !this.strict && look === Shot.Boulder ? Ray.OverWood : Ray.Shot;
+      if (!this.sover[k] || this.rocky) {
+        const mode = this.sover[k] ? Ray.Rock : !this.strict && look === Shot.Boulder ? Ray.OverWood : Ray.Shot;
         const wall = this.ray(x0, y0, x1, y1, this.sfrom[k], this.sto[k], mode);
         if (wall >= 0) {
           this.hitWall(k, wall);
@@ -1204,6 +1524,8 @@ export class Sim {
     if (look === Shot.Arrow || look === Shot.FireArrow) {
       const j = this.closestTo(x, y, 1.6, 1 - side);
       if (j < 0) return;
+      // The defenders dip their arrows once somebody stands in the tar.
+      if (side === DEF && this.struct[t] === S.TAR && this.rnd() < 0.3) this.ignite(t, 12, by);
       const wooden = UNITS[this.type[j]].wooden;
       const fire = look === Shot.FireArrow;
       this.hurt(j, this.sdmg[k] * (fire && wooden ? 2.5 : 1), by, Hit.Arrow);
@@ -1333,7 +1655,7 @@ export function lineUp(defender: Draft, attacker: Draft) {
   for (const [side, d] of [[DEF, defender], [ATT, attacker]] as const) {
     for (const list of [d.squads, d.weapons]) {
       for (let k = 0; k < list.length; k += 2, i++) {
-        const unit = UNITS[list[k]];
+        const unit = UNITS[kindOf(list[k])];
         const tile = list[k + 1];
         const o = i * ENT_STRIDE;
         const nth = unit.soldier ? taken[tile]++ * 2 : 0;

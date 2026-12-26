@@ -1,21 +1,24 @@
 // The plans being made, the tools that change them, and starting battles. The stage draws; React only shows the panels.
 import {
-  ATTACK_MAX_X, BLOCKS, DEFEND_MIN_X, MAP_H, MAP_W, S, SIM_VERSION, SOLDIER_LIMIT, SQUAD_SIZE, TILES, U, UNITS, type MapId, type Role,
+  ATTACK_MAX_X, BLOCKS, BUILD_LIMIT, DEFEND_MIN_X, GOLD_LIMIT, MAPS, MAP_H, MAP_W, S, SIM_VERSION, SOLDIER_LIMIT, SQUAD_SIZE, TILES, U, UNITS,
+  kindOf, orderOf, squadOf, type MapId, type Role,
 } from '../sim/config';
 import {
   addSquads, addStructs, addWeapon, canBuild, canMount, checkBlueprint, cloneDraft, dropPicked, emptyDraft, eraseAt, moveTo, pickAt, pickBox,
   shifted, squadTiles, toBlueprint, toDraft, usageOf, type Blueprint, type Draft, type Picked, type Usage,
 } from '../sim/blueprint';
-import type { BattleSetup } from '../sim/engine';
+import type { BattleResult, BattleSetup } from '../sim/engine';
+import { MISSIONS, type Mission } from '../sim/missions';
 import { army, castle, type ArmyId, type CastleId } from '../sim/presets';
 import type { Patch, Ring } from '../three/marks';
 import { Stage, typing, type Hud, type Spot } from '../three/stage';
+import { SKIES, TIMES, type Sky, type Time } from '../three/weather';
 import { loadBattle, loadBlueprint, saveBattle, saveBlueprint } from './api';
 import { Sound } from './sound';
 
 export type Tool = { kind: 'struct' | 'squad' | 'weapon'; id: number } | { kind: 'erase' } | { kind: 'move' };
 export type Shape = 'brush' | 'line' | 'rect' | 'fill';
-export type Dialog = 'share' | 'load' | 'help' | null;
+export type Dialog = 'share' | 'load' | 'help' | 'missions' | null;
 
 export interface State {
   hud: Hud | null;
@@ -34,6 +37,17 @@ export interface State {
   names: Record<Role, string>;
   /** Picked troops: how many of each kind. */
   picked: number[] | null;
+  /** The order all picked soldiers have, or -1 when they differ. */
+  order: number;
+  time: Time;
+  sky: Sky;
+  /** Soldiers cost gold. */
+  prices: boolean;
+  mission: Mission | null;
+  /** Best number of stars per mission. */
+  stars: Record<string, number>;
+  /** The buttons are hidden, to watch the battle. */
+  clean: boolean;
   dialog: Dialog;
   /** The result was closed to look around. */
   closed: boolean;
@@ -51,6 +65,17 @@ type Drag =
   | { kind: 'carry'; tile: number; moved: boolean; sx: number; sz: number; dx: number; dz: number; climbs: boolean; to: Picked | null };
 
 const STORE = 'bastion.plans';
+const MISSION_STORE = 'bastion.missions';
+const STARS = 'bastion.stars';
+const LOOK = 'bastion.look';
+const PRICES = 'bastion.prices';
+const NO_LIMIT = Infinity;
+export interface Limits {
+  soldiers: number;
+  gold: number;
+  build: number;
+  weapons: number;
+}
 const GOLD = 0xffcf4a;
 const GOOD = 0x6cf08c;
 const BAD = 0xff4a38;
@@ -59,6 +84,21 @@ const MOVE: Tool = { kind: 'move' };
 const TEAMS: Record<Role, string> = { defender: 'castle', attacker: 'army' };
 
 const clampTile = (v: number, most: number) => Math.min(most - 1, Math.max(0, Math.floor(v)));
+const stored = <T,>(key: string, or: T): T => {
+  try {
+    return (JSON.parse(localStorage.getItem(key) ?? 'null') as T | null) ?? or;
+  } catch {
+    return or;
+  }
+};
+const store = (key: string, value: unknown) => {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Storage full or off: it just won't be there next time.
+  }
+};
+const gold = (n: number) => n.toLocaleString('en-US');
 const newSeed = () => crypto.getRandomValues(new Uint32Array(1))[0];
 /** Whose ground this is. Nobody owns the river valley in the middle. */
 const ownerOf = (x: number): Role | null => (x < ATTACK_MAX_X ? 'attacker' : x >= DEFEND_MIN_X ? 'defender' : null);
@@ -90,8 +130,11 @@ function lineTiles(x0: number, y0: number, x1: number, y1: number): [number, num
 export class Game {
   state: State;
   private readonly listeners = new Set<() => void>();
-  private readonly plans = new Map<MapId, Record<Role, Draft>>();
-  private readonly undo: Draft[] = [];
+  /** The plans for each map, and for each mission under `m:` and its name. */
+  private readonly plans = new Map<string, Record<Role, Draft>>();
+  private undo: Draft[] = [];
+  /** The mission the battle on screen counts for. */
+  private scored: Mission | null = null;
   private readonly sound = new Sound();
   private stage: Stage | null = null;
   private canvas: HTMLCanvasElement | null = null;
@@ -109,7 +152,10 @@ export class Game {
   constructor() {
     this.restore();
     const map: MapId = 'river';
+    const look = stored<{ time?: Time; sky?: Sky }>(LOOK, {});
     this.state = {
+      time: TIMES.find(([t]) => t === look.time)?.[0] ?? 'day', sky: SKIES.find(([k]) => k === look.sky)?.[0] ?? 'clear',
+      prices: stored(PRICES, true), mission: null, stars: stored(STARS, {}), clean: false, order: 0,
       hud: null, side: 'defender', map, tool: MOVE, shape: 'brush', brush: 1, amount: 100, grab: Infinity,
       strict: true, muted: this.sound.muted, usage: this.usages(map), names: this.names(map), picked: null,
       dialog: null, closed: false, toast: '', busy: false, link: '', linkLocal: false, canUndo: false,
@@ -148,7 +194,12 @@ export class Game {
       this.preview();
     }, { signal });
     window.addEventListener('keydown', (e) => this.key(e), { signal });
-    this.stage = new Stage(canvas, this.sound, (hud) => this.set({ hud }));
+    this.stage = new Stage(canvas, this.sound, (hud) => {
+      const ended = hud.phase === 'over' && this.state.hud?.phase !== 'over';
+      this.set({ hud });
+      if (ended && hud.result) this.score(hud.result);
+    });
+    this.stage.setMood(this.state.time, this.state.sky);
     this.draw();
     void this.openLink();
     return () => {
@@ -177,10 +228,75 @@ export class Game {
   }
 
   // ---------- Plans ----------
+  /** The plans on this map: the free ones, or those of the mission being played. */
   private draftsOf(map: MapId): Record<Role, Draft> {
-    let p = this.plans.get(map);
-    if (!p) this.plans.set(map, (p = { defender: castle(map, 'stone'), attacker: army(map, 'balanced') }));
+    const mission = this.state?.mission ?? null;
+    const slot = mission ? `m:${mission.id}` : map;
+    let p = this.plans.get(slot);
+    if (!p) this.plans.set(slot, (p = mission ? this.missionPlans(mission) : { defender: castle(map, 'stone'), attacker: army(map, 'balanced') }));
     return p;
+  }
+
+  private missionPlans(m: Mission): Record<Role, Draft> {
+    const saved = checkBlueprint(stored<Record<string, unknown>>(MISSION_STORE, {})[m.id]);
+    const mine = saved.ok && saved.bp.role === m.role && saved.bp.map === m.map ? toDraft(saved.bp) : this.preset(m.role, m.start, m);
+    return m.role === 'defender' ? { defender: mine, attacker: m.enemy() } : { defender: m.enemy(), attacker: mine };
+  }
+
+  /** A ready-made plan, cut down to what a mission allows. */
+  private preset(role: Role, id: CastleId | ArmyId, m: Mission | null): Draft {
+    const map = m?.map ?? this.state.map;
+    const size = m ? m.soldiers / SOLDIER_LIMIT : 1;
+    const d = role === 'defender' ? castle(map, id as CastleId, size, m?.build) : army(map, id as ArmyId, size);
+    if (m) d.weapons.length = Math.min(d.weapons.length, m.weapons * 2);
+    return d;
+  }
+
+  limits(): Limits {
+    const { mission, prices } = this.state;
+    if (mission) return mission;
+    return { soldiers: SOLDIER_LIMIT, gold: prices ? GOLD_LIMIT : NO_LIMIT, build: BUILD_LIMIT, weapons: NO_LIMIT };
+  }
+
+  /** In a mission the enemy's side is not yours to change. */
+  private mine(role: Role) {
+    return !this.state.mission || this.state.mission.role === role;
+  }
+
+  // ---------- Missions ----------
+  startMission(m: Mission) {
+    this.toPlans();
+    this.pick(null);
+    this.undo = [];
+    this.set({ mission: m, map: m.map, side: m.role, dialog: null, tool: MOVE });
+    this.stage?.setMood(m.time, m.sky);
+    this.changed();
+    this.stage?.look('field');
+  }
+
+  leaveMission() {
+    if (!this.state.mission) return;
+    this.pick(null);
+    this.undo = [];
+    this.set({ mission: null });
+    this.stage?.setMood(this.state.time, this.state.sky);
+    this.changed();
+  }
+
+  /** The battle is over: how many stars was that? */
+  private score(r: BattleResult) {
+    const m = this.scored;
+    if (!m || r.winner !== m.role) return;
+    const n = m.stars.filter((x) => x.ok(r)).length;
+    if (n <= (this.state.stars[m.id] ?? 0)) return;
+    const stars = { ...this.state.stars, [m.id]: n };
+    this.set({ stars });
+    store(STARS, stars);
+  }
+
+  /** The mission this battle counts for, for the result window. */
+  get counted() {
+    return this.scored;
   }
 
   private usages(map: MapId): Record<Role, Usage> {
@@ -220,11 +336,14 @@ export class Game {
     this.draw(stay);
     clearTimeout(this.saveTimer);
     this.saveTimer = window.setTimeout(() => {
-      try {
-        localStorage.setItem(STORE, JSON.stringify([...this.plans.values()].flatMap((p) => [toBlueprint(p.defender), toBlueprint(p.attacker)])));
-      } catch {
-        // Storage full or off: the plans just won't be there next time.
+      const free = MAPS.flatMap((m) => this.plans.get(m.id) ?? []);
+      store(STORE, free.flatMap((p) => [toBlueprint(p.defender), toBlueprint(p.attacker)]));
+      const kept = stored<Record<string, unknown>>(MISSION_STORE, {});
+      for (const m of MISSIONS) {
+        const p = this.plans.get(`m:${m.id}`);
+        if (p) kept[m.id] = toBlueprint(p[m.role]);
       }
+      store(MISSION_STORE, kept);
     }, 400);
   }
 
@@ -291,6 +410,33 @@ export class Game {
   setBrush(brush: number) { this.set({ brush }); }
   setAmount(amount: number) { this.set({ amount }); }
   setGrab(grab: number) { this.set({ grab }); }
+
+  setLook(time: Time, sky: Sky) {
+    this.set({ time, sky });
+    store(LOOK, { time, sky });
+    this.stage?.setMood(time, sky);
+  }
+
+  setPrices(prices: boolean) {
+    this.set({ prices });
+    store(PRICES, prices);
+  }
+
+  setClean(clean: boolean) { this.set({ clean }); }
+
+  /** Starts a video of the battle, or ends it and saves the file. */
+  film() {
+    if (this.state.hud?.filming) return this.stage?.stopFilm();
+    this.stage?.startFilm((video, ending) => {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(video);
+      a.download = `bastion-battle.${ending}`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+      this.toast('The video is in your downloads.');
+    });
+  }
+
   setStrict(strict: boolean) { this.set({ strict }); }
   setDialog(dialog: Dialog) { this.set({ dialog, link: '', linkLocal: false }); }
   close(closed: boolean) { this.set({ closed }); }
@@ -307,7 +453,7 @@ export class Game {
   }
 
   usePreset(role: Role, id: CastleId | ArmyId) {
-    this.replace(role === 'defender' ? castle(this.state.map, id as CastleId) : army(this.state.map, id as ArmyId));
+    this.replace(this.preset(role, id, this.state.mission));
   }
 
   clear(role: Role) {
@@ -324,6 +470,7 @@ export class Game {
 
   private usePlan(bp: Blueprint) {
     this.toPlans();
+    this.leaveMission();
     this.replace(toDraft(bp));
     this.set({ dialog: null });
     this.toast(`“${bp.name}” is now the ${TEAMS[bp.role]}.`);
@@ -334,12 +481,17 @@ export class Game {
     this.picked = p && p.squads.length + p.weapons.length ? p : null;
     const d = this.draft();
     let kinds: number[] | null = null;
+    let order = -2;
     if (this.picked) {
       kinds = new Array<number>(UNITS.length).fill(0);
-      for (const i of this.picked.squads) kinds[d.squads[i]] += SQUAD_SIZE;
+      for (const i of this.picked.squads) {
+        kinds[kindOf(d.squads[i])] += SQUAD_SIZE;
+        const own = orderOf(d.squads[i]);
+        order = order === -2 || order === own ? own : -1;
+      }
       for (const i of this.picked.weapons) kinds[d.weapons[i]]++;
     }
-    this.set({ picked: kinds });
+    this.set({ picked: kinds, order });
   }
 
   removePicked() {
@@ -355,7 +507,17 @@ export class Game {
     if (!this.picked || !this.planning) return;
     const d = this.draft();
     this.keep(cloneDraft(d));
-    for (const i of this.picked.squads) d.squads[i] = unit;
+    for (const i of this.picked.squads) d.squads[i] = squadOf(unit, orderOf(d.squads[i]));
+    this.pick(this.picked);
+    this.changed(true);
+  }
+
+  /** What the picked soldiers do once the battle starts. */
+  giveOrder(order: number) {
+    if (!this.picked || !this.planning) return;
+    const d = this.draft();
+    this.keep(cloneDraft(d));
+    for (const i of this.picked.squads) d.squads[i] = squadOf(kindOf(d.squads[i]), order);
     this.pick(this.picked);
     this.changed(true);
   }
@@ -405,10 +567,10 @@ export class Game {
   async shareReplay() {
     const result = this.state.hud?.result;
     if (!this.setup || !result) return;
-    const { defender, attacker, seed, strict } = this.setup;
+    const { defender, attacker, seed, strict, seconds } = this.setup;
     this.set({ busy: true });
     try {
-      const saved = await saveBattle({ defender, attacker, seed, strict, version: SIM_VERSION, winner: result.winner }, result);
+      const saved = await saveBattle({ defender, attacker, seed, strict, seconds, version: SIM_VERSION, winner: result.winner }, result);
       this.set({ link: `${location.origin}/replay/${saved.id}`, linkLocal: saved.local });
     } catch (err) {
       this.toast(err instanceof Error ? err.message : 'The replay could not be saved.');
@@ -419,7 +581,8 @@ export class Game {
   private async replay(id: string) {
     const b = await loadBattle(id);
     if (b.version !== SIM_VERSION) this.toast('This replay is from another version of the game, so it may end differently.');
-    this.run({ map: b.defender.map, defender: b.defender, attacker: b.attacker, seed: b.seed, strict: b.strict }, false);
+    this.scored = null;
+    this.run({ map: b.defender.map, defender: b.defender, attacker: b.attacker, seed: b.seed, strict: b.strict, seconds: b.seconds }, false);
   }
 
   // ---------- Battle ----------
@@ -427,7 +590,25 @@ export class Game {
     const p = this.draftsOf(this.state.map);
     if (!p.defender.squads.length) return this.toast('The castle has no soldiers yet.');
     if (!p.attacker.squads.length) return this.toast('The attackers have no soldiers yet.');
-    this.run({ map: this.state.map, defender: toBlueprint(p.defender), attacker: toBlueprint(p.attacker), seed: newSeed(), strict: this.state.strict }, true);
+    const { mission } = this.state;
+    for (const role of ['defender', 'attacker'] as const) {
+      const over = this.mine(role) && this.tooMuch(p[role]);
+      if (over) return this.toast(over);
+    }
+    this.scored = mission;
+    this.run({ map: this.state.map, defender: toBlueprint(p.defender), attacker: toBlueprint(p.attacker), seed: newSeed(), strict: this.state.strict, seconds: mission?.seconds }, true);
+  }
+
+  /** Why this plan may not fight, if it is over a limit. */
+  private tooMuch(d: Draft): string | null {
+    const most = this.limits();
+    const u = usageOf(d);
+    const who = d.role === 'defender' ? 'The castle' : 'The army';
+    if (u.gold > most.gold) return `${who} costs ${gold(u.gold)} gold, ${gold(u.gold - most.gold)} too much. Use cheaper soldiers${this.state.mission ? '.' : ', or turn prices off.'}`;
+    if (u.soldiers > most.soldiers) return `${who} has ${gold(u.soldiers)} soldiers. ${gold(most.soldiers)} is the most here.`;
+    if (u.build > most.build) return `${who} uses ${gold(u.build)} building points. ${gold(most.build)} is the most here.`;
+    if (d.weapons.length / 2 > most.weapons) return `${who} has ${d.weapons.length / 2} weapons. ${most.weapons} is the most here.`;
+    return null;
   }
 
   /** The same plans again, with the same luck or new luck. */
@@ -439,7 +620,7 @@ export class Game {
     this.letGo();
     this.pick(null);
     this.setup = setup;
-    this.set({ dialog: null, closed: false, link: '', linkLocal: false });
+    this.set({ dialog: null, closed: false, clean: false, link: '', linkLocal: false });
     if (this.canvas) this.canvas.style.cursor = '';
     this.stage?.fight(setup, fromPlan);
   }
@@ -485,7 +666,7 @@ export class Game {
     e.stopImmediatePropagation();
     this.canvas!.setPointerCapture(e.pointerId);
     const owner = ownerOf(spot.x);
-    if (owner && fits(tool, owner)) this.face(owner);
+    if (owner && fits(tool, owner) && this.mine(owner)) this.face(owner);
     const d = this.draft();
 
     if (moving && e.shiftKey) {
@@ -567,6 +748,7 @@ export class Game {
       if (!this.drag) this.undoLast();
       return;
     }
+    if (k === 'h' && !e.metaKey && !e.ctrlKey && !e.altKey && this.state.hud?.phase === 'fight') return this.setClean(!this.state.clean);
     if (e.metaKey || e.ctrlKey || e.altKey || !this.planning) return;
     if ((k === 'delete' || k === 'backspace') && this.picked && !this.drag) {
       e.preventDefault();
@@ -596,20 +778,22 @@ export class Game {
       // Dragging puts down block after block, one block-width apart.
       const width = Math.max(1, Math.sqrt(amount / SQUAD_SIZE / Math.PI) * 1.8);
       if (!first && far < width) return;
-      const tiles = squadTiles(d, tool.id, x, z, amount);
+      const tiles = squadTiles(d, tool.id, x, z, this.affordable(d, tool.id, amount));
       if (tiles.length) {
         addSquads(d, tool.id, tiles);
         this.commit();
         this.sound.place();
         this.changed();
       } else if (first) {
-        this.toast(this.state.usage[side].soldiers >= SOLDIER_LIMIT
-          ? `All ${SOLDIER_LIMIT.toLocaleString('en-US')} soldiers are placed. Remove some first.`
+        const most = this.limits();
+        this.toast(this.state.usage[side].soldiers >= most.soldiers ? `All ${gold(most.soldiers)} soldiers are placed. Remove some first.`
+          : this.affordable(d, tool.id, amount) < SQUAD_SIZE ? 'Not enough gold for more of them.'
           : 'Soldiers go left of the red line or right of the blue line, on free ground.');
       }
     } else if (tool.kind === 'weapon') {
       if (!first && far < 2) return;
-      const problem = addWeapon(d, tool.id, clampTile(z, MAP_H) * MAP_W + clampTile(x, MAP_W));
+      const most = this.limits().weapons;
+      const problem = d.weapons.length / 2 >= most ? `${most} weapons is the most in this mission.` : addWeapon(d, tool.id, clampTile(z, MAP_H) * MAP_W + clampTile(x, MAP_W));
       if (!problem) {
         this.commit();
         this.sound.place();
@@ -620,10 +804,18 @@ export class Game {
     drag.lz = z;
   }
 
+  /** How many of the wanted soldiers there is still room and gold for. */
+  private affordable(d: Draft, unit: number, amount: number): number {
+    const most = this.limits();
+    const u = usageOf(d);
+    const left = Math.min(amount, most.soldiers - u.soldiers, (most.gold - u.gold) / UNITS[unit].price);
+    return Math.max(0, Math.floor(left / SQUAD_SIZE) * SQUAD_SIZE);
+  }
+
   private build(id: number, tiles: number[]) {
     const d = this.draft();
     if (!tiles.some((t) => d.struct[t] !== id && canBuild(d, id, t))) return;
-    const enough = addStructs(d, id, tiles);
+    const enough = addStructs(d, id, tiles, this.limits().build);
     this.commit();
     this.sound.place();
     if (!enough) this.toast('Not enough building points for all of that.');
@@ -703,7 +895,7 @@ export class Game {
       // Shows which group a click would pick up.
       cursor = 'grab';
       const role = ownerOf(spot.x);
-      const under = role && pickAt(this.draft(role), spot.tile, grab);
+      const under = role && this.mine(role) && pickAt(this.draft(role), spot.tile, grab);
       const mine = picked && role === side ? new Set(this.tilesOf(d, picked)) : null;
       if (under && !mine?.has(spot.tile)) patches.push({ tiles: this.tilesOf(this.draft(role), under), color: HOVER });
     } else if (spot && tool.kind === 'erase') {
@@ -714,9 +906,9 @@ export class Game {
       patches.push({ tiles: tiles.filter((t) => canBuild(castleSide, tool.id, t)), color: GOOD }, { tiles: tiles.filter((t) => !canBuild(castleSide, tool.id, t)), color: BAD });
     } else if (spot && (tool.kind === 'squad' || tool.kind === 'weapon')) {
       const owner = ownerOf(spot.x);
-      const to = owner && fits(tool, owner) ? this.draft(owner) : d;
+      const to = owner && fits(tool, owner) && this.mine(owner) ? this.draft(owner) : d;
       if (tool.kind === 'squad') {
-        const tiles = owner ? squadTiles(to, tool.id, spot.x, spot.z, amount) : [];
+        const tiles = owner ? squadTiles(to, tool.id, spot.x, spot.z, this.affordable(to, tool.id, amount)) : [];
         patches.push(tiles.length ? { tiles, color: GOOD } : { tiles: [spot.tile], color: BAD });
       } else {
         patches.push({ tiles: [spot.tile], color: canMount(to, tool.id, spot.tile) ? GOOD : BAD });

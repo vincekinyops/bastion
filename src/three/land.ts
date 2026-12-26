@@ -1,8 +1,8 @@
 import {
   BufferAttribute, BufferGeometry, Color, Float32BufferAttribute, Group, Mesh, MeshLambertMaterial, MeshPhongMaterial, PlaneGeometry,
-  Vector2, type DataTexture,
+  Vector2, type DataTexture, type Material,
 } from 'three';
-import { BLOCKS, G, MAP_H, MAP_W, S } from '../sim/config';
+import { G, MAP_H, MAP_W, S, TILES, WATER } from '../sim/config';
 import { mulberry32, noise } from '../sim/rng';
 import { Copies } from './kit';
 import { tree } from './models';
@@ -14,14 +14,18 @@ TOP[S.WOOD] = 1.9;
 TOP[S.STONE] = 2.4;
 TOP[S.GATE] = 2.9;
 TOP[S.TOWER] = 3.75;
+TOP[S.LIFTED] = 1.7;
 
 export const WATER_Y = -0.2;
 export const SPAN_Y = 0.3;
 const BRIDGE_Y = 0.24;
 const PONTOON_Y = 0.02;
 
-const DEPTH = [0, 0, 0.05, 0.4, 1.3, 1.05, 1.3];
-const COLORS = [0x5c7a34, 0x86683f, 0xb39c67, 0x8b7d55, 0x3c4636, 0x3f4937, 0x3c4636].map((c) => new Color(c));
+/** Not a kind of ground, but drawn like one. */
+const TAR = 8;
+const DEPTH = [0, 0, 0.05, 0.4, 1.3, 1.05, 1.3, 0, 0.1];
+const COLORS = [0x5c7a34, 0x86683f, 0xb39c67, 0x8b7d55, 0x3c4636, 0x3f4937, 0x3c4636, 0x6d675d, 0x15110d].map((c) => new Color(c));
+const WHITE = new Color(0xe9edf0);
 const NEAR = [[0, 0, 2], [0.5, 0, 1], [-0.5, 0, 1], [0, 0.5, 1], [0, -0.5, 1]];
 
 const smooth = (a: number, b: number, v: number) => {
@@ -43,6 +47,21 @@ const ZS = lines(MAP_H);
 /** Grid lines before the battlefield starts. */
 const EDGE = XS.indexOf(0);
 
+/** How much snow lies on everything that faces up, 0 to 1. */
+export const snow = { value: 0 };
+
+/** Lets snow settle on a material. */
+export function snowy<T extends Material>(material: T): T {
+  material.onBeforeCompile = (s) => {
+    s.uniforms.uSnow = snow;
+    s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\nvarying float vUp;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvUp = normal.y;');
+    s.fragmentShader = s.fragmentShader.replace('#include <common>', '#include <common>\nuniform float uSnow;\nvarying float vUp;')
+      .replace('#include <color_fragment>', '#include <color_fragment>\ndiffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.8, 0.85, 0.92), uSnow * smoothstep(0.45, 0.9, vUp));');
+  };
+  return material;
+}
+
 /** The ground, the water and everything growing on it. `ground` and `struct` are shared: change them, then call rebuild or patch. */
 export class Land {
   readonly group = new Group();
@@ -57,10 +76,17 @@ export class Land {
   private readonly grass: Copies;
   /** Seconds until the grass is planted again after digging. */
   private regrow = 0;
-  /** Where the river leaves the map, top and bottom, so the hills stay clear of it. */
-  private riverX: [number, number] = [-1000, -1000];
+  /** For each tile along the top, bottom, left and right border: how far the nearest deep water on that border is. */
+  private readonly shore = [new Float32Array(MAP_W), new Float32Array(MAP_W), new Float32Array(MAP_H), new Float32Array(MAP_H)];
+  /** How hilly it is outside the battlefield. */
+  private relief = 1;
+  /** Water in moats that were dug up on a hill. */
+  private readonly pools: Mesh;
+  /** The highest point of the battlefield. */
+  peak = 0;
 
-  constructor(private readonly ground: Uint8Array, private readonly struct: Uint8Array) {
+  /** `hill` is how high each tile lies; the bumps in the ground come on top of it. */
+  constructor(private readonly ground: Uint8Array, private readonly struct: Uint8Array, readonly hill: Float32Array) {
     const uv = new Float32Array(XS.length * ZS.length * 2);
     ZS.forEach((z, j) => XS.forEach((x, i) => uv.set([x * 0.22, z * 0.22], (j * XS.length + i) * 2)));
     const index = new Uint32Array((XS.length - 1) * (ZS.length - 1) * 6);
@@ -78,23 +104,25 @@ export class Land {
     this.geo.setAttribute('color', new BufferAttribute(this.col, 3));
     this.geo.setAttribute('uv', new BufferAttribute(uv, 2));
     this.geo.setIndex(new BufferAttribute(index, 1));
-    const land = new Mesh(this.geo, new MeshLambertMaterial({ vertexColors: true, map: speckle() }));
+    const land = new Mesh(this.geo, snowy(new MeshLambertMaterial({ vertexColors: true, map: speckle() })));
     land.receiveShadow = true;
     land.frustumCulled = false;
     this.group.add(land);
 
     this.ripple = ripples();
     this.ripple.repeat.set(120, 120);
-    const water = new Mesh(
-      new PlaneGeometry(900, 900),
-      new MeshPhongMaterial({ color: 0x2f6478, specular: 0xfff0d0, shininess: 70, normalMap: this.ripple, transparent: true, opacity: 0.8, depthWrite: false, normalScale: new Vector2(0.45, 0.45) }),
-    );
+    const wet = new MeshPhongMaterial({ color: 0x2f6478, specular: 0xfff0d0, shininess: 70, normalMap: this.ripple, transparent: true, opacity: 0.8, depthWrite: false, normalScale: new Vector2(0.45, 0.45) });
+    const water = new Mesh(new PlaneGeometry(900, 900), wet);
     water.rotation.x = -Math.PI / 2;
     water.position.set(MAP_W / 2, WATER_Y, MAP_H / 2);
     water.receiveShadow = true;
     this.group.add(water);
+    this.pools = new Mesh(new BufferGeometry(), wet);
+    this.pools.receiveShadow = true;
+    this.pools.frustumCulled = false;
+    this.group.add(this.pools);
 
-    this.trees = new Copies(this.group, tree(), new MeshLambertMaterial({ vertexColors: true }), 1500);
+    this.trees = new Copies(this.group, tree(), snowy(new MeshLambertMaterial({ vertexColors: true })), 1500);
     const blade = new BufferGeometry();
     const tuft: number[] = [];
     for (let n = 0; n < 4; n++) {
@@ -108,20 +136,26 @@ export class Land {
   }
 
   /** A different map: everything again. */
-  rebuild() {
-    const mean = (row: number) => {
-      let sum = 0;
-      let n = 0;
-      for (let x = 0; x < MAP_W; x++) {
-        if (this.ground[row * MAP_W + x] === G.DEEP) {
-          sum += x;
-          n++;
-        }
+  rebuild(relief = 1) {
+    this.relief = relief;
+    const border = [(k: number) => k, (k: number) => (MAP_H - 1) * MAP_W + k, (k: number) => k * MAP_W, (k: number) => k * MAP_W + MAP_W - 1];
+    this.shore.forEach((far, side) => {
+      far.fill(1000);
+      let last = -1000;
+      for (let k = 0; k < far.length; k++) {
+        if (this.ground[border[side](k)] === G.DEEP) last = k;
+        far[k] = k - last;
       }
-      return n ? sum / n : -1000;
-    };
-    this.riverX = [mean(0), mean(MAP_H - 1)];
+      last = 2000;
+      for (let k = far.length - 1; k >= 0; k--) {
+        if (this.ground[border[side](k)] === G.DEEP) last = k;
+        far[k] = Math.min(far[k], last - k);
+      }
+    });
     this.shape(0, 0, XS.length - 1, ZS.length - 1);
+    this.peak = 0;
+    for (const y of this.h) if (y > this.peak) this.peak = y;
+    this.fillPools();
     this.plantTrees();
     this.plantGrass();
   }
@@ -130,12 +164,49 @@ export class Land {
   patch(x0: number, z0: number, x1: number, z1: number) {
     const lo = (v: number) => EDGE + Math.max(0, v - 2) * 2;
     this.shape(lo(x0), lo(z0), EDGE + Math.min(MAP_W, x1 + 3) * 2, EDGE + Math.min(MAP_H, z1 + 3) * 2);
+    this.fillPools();
     this.replant();
   }
 
   /** Something was built or taken away: grass again once the editing stops for a moment. */
   replant() {
     this.regrow = 0.3;
+  }
+
+  /** The big sheet of water lies at sea level. Moats on higher ground get their own, a little under the edge. */
+  private fillPools() {
+    const wet = new Set<number>();
+    for (let t = 0; t < TILES; t++) {
+      if (!WATER[this.ground[t]] || this.hill[t] < 0.02) continue;
+      const x = t % MAP_W;
+      const z = (t / MAP_W) | 0;
+      // One tile further on all sides, so the water reaches under the banks.
+      for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) {
+        if (x + dx >= 0 && x + dx < MAP_W && z + dz >= 0 && z + dz < MAP_H) wet.add(t + dz * MAP_W + dx);
+      }
+    }
+    this.pools.visible = wet.size > 0;
+    if (!wet.size) return;
+    const pos = new Float32Array(wet.size * 18);
+    const nor = new Float32Array(wet.size * 18);
+    const uv = new Float32Array(wet.size * 12);
+    let k = 0;
+    for (const t of wet) {
+      for (const [dx, dz] of [[0, 0], [0, 1], [1, 0], [1, 0], [0, 1], [1, 1]]) {
+        const x = (t % MAP_W) + dx;
+        const z = ((t / MAP_W) | 0) + dz;
+        pos.set([x, this.hillAt(x, z) + WATER_Y, z], k * 3);
+        nor[k * 3 + 1] = 1;
+        uv.set([x / 900, -z / 900], k * 2);
+        k++;
+      }
+    }
+    this.pools.geometry.dispose();
+    const g = new BufferGeometry();
+    g.setAttribute('position', new BufferAttribute(pos, 3));
+    g.setAttribute('normal', new BufferAttribute(nor, 3));
+    g.setAttribute('uv', new BufferAttribute(uv, 2));
+    this.pools.geometry = g;
   }
 
   private shape(i0: number, j0: number, i1: number, j1: number) {
@@ -175,7 +246,33 @@ export class Land {
   private typeAt(x: number, z: number) {
     const tx = Math.min(MAP_W - 1, Math.max(0, Math.floor(x)));
     const tz = Math.min(MAP_H - 1, Math.max(0, Math.floor(z)));
-    return this.ground[tz * MAP_W + tx];
+    const t = tz * MAP_W + tx;
+    return this.struct[t] === S.TAR ? TAR : this.ground[t];
+  }
+
+  /** The smooth height of the hills, without the small bumps and without what was dug. */
+  hillAt(x: number, z: number): number {
+    const gx = Math.min(MAP_W - 1.001, Math.max(0, x - 0.5));
+    const gz = Math.min(MAP_H - 1.001, Math.max(0, z - 0.5));
+    const ix = Math.floor(gx);
+    const iz = Math.floor(gz);
+    const fx = gx - ix;
+    const fz = gz - iz;
+    const a = iz * MAP_W + ix;
+    const { hill } = this;
+    return (hill[a] * (1 - fx) + hill[a + 1] * fx) * (1 - fz) + (hill[a + MAP_W] * (1 - fx) + hill[a + MAP_W + 1] * fx) * fz;
+  }
+
+  /** How high the water stands here, if there is any. */
+  waterAt(x: number, z: number): number {
+    return this.hillAt(x, z) + WATER_Y;
+  }
+
+  /** Outside the battlefield: how far this spot is from where water leaves the map. */
+  private fromWater(x: number, z: number): number {
+    const kx = Math.min(MAP_W - 1, Math.max(0, Math.floor(x)));
+    const kz = Math.min(MAP_H - 1, Math.max(0, Math.floor(z)));
+    return z < 0 ? this.shore[0][kx] : z > MAP_H ? this.shore[1][kx] : x < 0 ? this.shore[2][kz] : this.shore[3][kz];
   }
 
   /** Height and colour of the ground at a grid point. Banks are bent a little so they don't look like tiles. */
@@ -183,10 +280,12 @@ export class Land {
     const wx = x + (noise(x * 0.8, z * 0.8, 41) - 0.5) * 0.8;
     const wz = z + (noise(x * 0.8, z * 0.8, 42) - 0.5) * 0.8;
     let depth = 0;
+    let rock = 0;
     out.setRGB(0, 0, 0);
     for (const [dx, dz, weight] of NEAR) {
       const t = this.typeAt(wx + dx, wz + dz);
       depth += (DEPTH[t] * weight) / 6;
+      if (t === G.ROCK) rock += weight / 6;
       const c = COLORS[t];
       out.r += (c.r * weight) / 6;
       out.g += (c.g * weight) / 6;
@@ -196,13 +295,16 @@ export class Land {
     out.multiplyScalar(shade);
     const dry = 1 - Math.min(1, depth * 3);
     let y = -depth + dry * noise(x / 13, z / 13, 51) * 0.2;
+    const high = this.hillAt(x, z);
+    if (rock > 0) y += rock * (noise(x / 2.7, z / 2.7, 57) - 0.35) * Math.min(3, high * 0.5);
+    // Old snow on the mountain tops.
+    if (rock > 0 && high > 11) out.lerp(WHITE, smooth(11, 17, high + noise(x / 4, z / 4, 58) * 5) * 0.85);
     const away = Math.max(-x, x - MAP_W, -z, z - MAP_H, 0);
     if (away > 0) {
-      const river = z < 0 ? this.riverX[0] : z > MAP_H ? this.riverX[1] : -1000;
-      const clear = smooth(8, 42, Math.abs(x - river));
-      y += smooth(6, 120, away) * clear * (noise(x / 52, z / 52, 61) * 34 + noise(x / 17, z / 17, 62) * 5);
+      const clear = smooth(8, 42, this.fromWater(x, z));
+      y += smooth(6, 120, away) * clear * this.relief * (noise(x / 52, z / 52, 61) * 34 + noise(x / 17, z / 17, 62) * 5);
     }
-    return y;
+    return y + high * (1 - 0.6 * smooth(30, 200, away));
   }
 
   heightAt(x: number, z: number): number {
@@ -222,17 +324,18 @@ export class Land {
     if (x < 0 || z < 0 || x >= MAP_W || z >= MAP_H) return this.heightAt(x, z);
     const t = Math.floor(z) * MAP_W + Math.floor(x);
     const s = this.struct[t];
-    if (s === S.BRIDGE) return BRIDGE_Y;
-    if (s === S.PONTOON) return PONTOON_Y;
-    if (this.ground[t] === G.SPAN) return SPAN_Y;
+    if (s === S.BRIDGE || s === S.DRAW) return this.hill[t] + BRIDGE_Y;
+    if (s === S.PONTOON) return this.hill[t] + PONTOON_Y;
+    if (this.ground[t] === G.SPAN) return this.hill[t] + SPAN_Y;
     return this.heightAt(x, z) + (s === S.RUBBLE ? 0.2 : 0);
   }
 
   /** Top of whatever stands here, for shots leaving or hitting a wall. */
   roofAt(x: number, z: number): number {
-    if (x < 0 || z < 0 || x >= MAP_W || z >= MAP_H) return 0;
-    const s = this.struct[Math.floor(z) * MAP_W + Math.floor(x)];
-    return BLOCKS[s] ? TOP[s] : this.floorAt(x, z);
+    if (x < 0 || z < 0 || x >= MAP_W || z >= MAP_H) return this.heightAt(x, z);
+    const t = Math.floor(z) * MAP_W + Math.floor(x);
+    const top = TOP[this.struct[t]];
+    return top ? this.hill[t] + top : this.floorAt(x, z);
   }
 
   private plantTrees() {
@@ -245,8 +348,7 @@ export class Land {
       const z = -80 + rnd() * (MAP_H + 160);
       const away = Math.max(-x, x - MAP_W, -z, z - MAP_H);
       if (away < 3 || noise(x / 16, z / 16, 71) < 0.42) continue;
-      const river = z < 0 ? this.riverX[0] : z > MAP_H ? this.riverX[1] : -1000;
-      if (Math.abs(x - river) < 11) continue;
+      if (this.fromWater(x, z) < 11 || this.hillAt(x, z) > 12) continue;
       const s = 0.9 + rnd() * 1.1;
       const v = 0.8 + rnd() * 0.45;
       trees.add(x, this.sample(x, z, c) - 0.15, z, s, s * (0.9 + rnd() * 0.4), s, [0, rnd() * 6, 0], new Color(v, v, v * 0.9));

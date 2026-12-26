@@ -63,15 +63,17 @@ async function saveBattle(req: Request, env: Env) {
 }
 
 async function getBattle(env: Env, id: string) {
-  const b = await env.DB.prepare('select defender_id, attacker_id, seed, strict, sim_version, winner from battles where id = ?')
+  const b = await env.DB.prepare('select defender_id, attacker_id, seed, strict, sim_version, winner, stats from battles where id = ?')
     .bind(id)
-    .first<{ defender_id: string; attacker_id: string; seed: number; strict: number; sim_version: number; winner: string }>();
+    .first<{ defender_id: string; attacker_id: string; seed: number; strict: number; sim_version: number; winner: string; stats: string }>();
   if (!b) return fail(404, 'There is no replay with that link.');
   const [d, a] = await Promise.all([loadBlueprint(env, b.defender_id), loadBlueprint(env, b.attacker_id)]);
   if (!d || !a) return fail(404, 'The blueprints of this replay are gone.');
   return Response.json({
     defender: JSON.parse(d.body), attacker: JSON.parse(a.body),
     seed: b.seed, strict: b.strict === 1, version: b.sim_version, winner: b.winner,
+    // Missions can be shorter than the usual ten minutes.
+    seconds: (JSON.parse(b.stats) as { length?: number } | null)?.length,
   });
 }
 

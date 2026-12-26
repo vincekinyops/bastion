@@ -1,9 +1,11 @@
 import './styles.css';
 import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
-import { BATTLE_SECONDS, BUILD_LIMIT, MAPS, SOLDIERS, SOLDIER_LIMIT, STRUCTS, UNITS, sourceName, weaponsFor, type MapId, type Role } from '../sim/config';
+import { GOLD_LIMIT, MAPS, ORDERS, SOLDIERS, SOLDIER_LIMIT, STRUCTS, UNITS, sourceName, weaponsFor, type MapId, type Role } from '../sim/config';
+import { MISSIONS, type Mission } from '../sim/missions';
 import { ARMIES, CASTLES, type ArmyId, type CastleId } from '../sim/presets';
 import type { Hud, View } from '../three/stage';
 import { TEAM_CSS, emblem } from '../three/textures';
+import { SKIES, TIMES, type Sky, type Time } from '../three/weather';
 import { Game, KINDS, type Shape, type State, type Tool } from './game';
 
 const game = new Game();
@@ -45,6 +47,7 @@ export function App() {
       {s.dialog === 'share' && <ShareDialog s={s} />}
       {s.dialog === 'load' && <LoadDialog s={s} />}
       {s.dialog === 'help' && <HelpDialog />}
+      {s.dialog === 'missions' && <MissionsDialog s={s} />}
     </div>
   );
 }
@@ -83,6 +86,25 @@ const Views = ({ list }: { list: [View, string][] }) => (
   <>{list.map(([v, label]) => <button key={v} onClick={() => game.view?.look(v)}>{label}</button>)}</>
 );
 
+/** Time of day and weather. In a mission they are part of the mission. */
+const Look = ({ s }: { s: State }) => (
+  <>
+    <select aria-label="Time of day" value={s.time} onChange={(e) => game.setLook(e.target.value as Time, s.sky)}>
+      {TIMES.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
+    </select>
+    <select aria-label="Weather" value={s.sky} onChange={(e) => game.setLook(s.time, e.target.value as Sky)}>
+      {SKIES.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
+    </select>
+  </>
+);
+
+/** Something used up out of a limit. Red when it is over. */
+const Meter = ({ name, n, of }: { name: string; n: number; of: number }) => (
+  <div className={n > of ? 'meter overdrawn' : 'meter'}><span>{name}</span><b>{num(n)}{of !== Infinity && <small> / {num(of)}</small>}</b></div>
+);
+
+const Stars = ({ n }: { n: number }) => <span className="stars" role="img" aria-label={`${n} of 3 stars`}>{'★'.repeat(n)}<i>{'★'.repeat(3 - n)}</i></span>;
+
 const Extras = ({ s, hud }: { s: State; hud: Hud }) => (
   <>
     <button onClick={() => game.view?.setHigh(!hud.high)}>{hud.high ? 'Quality: high' : 'Quality: low'}</button>
@@ -93,20 +115,34 @@ const Extras = ({ s, hud }: { s: State; hud: Hud }) => (
 
 // ---------- Before the battle ----------
 function Planning({ s, hud }: { s: State; hud: Hud }) {
+  const most = game.limits();
+  const { mission } = s;
+  const cap = (role: Role) => (!mission ? SOLDIER_LIMIT : mission.role === role ? mission.soldiers : s.usage[role].soldiers);
+  const used = s.usage[s.side];
   return (
     <div className="over">
       <Palette s={s} />
       <div className="mid">
         <header className="top">
           <div className="bars">
-            <Bar side={0} count={s.usage.defender.soldiers} of={SOLDIER_LIMIT} limit />
-            <div className="time"><span>Building points</span><b>{num(s.usage.defender.build)}<small> / {num(BUILD_LIMIT)}</small></b></div>
-            <Bar side={1} count={s.usage.attacker.soldiers} of={SOLDIER_LIMIT} limit />
+            <Bar side={0} count={s.usage.defender.soldiers} of={cap('defender')} limit />
+            <div className="meters">
+              {most.gold !== Infinity && <Meter name="Gold" n={used.gold} of={most.gold} />}
+              {s.side === 'defender' && <Meter name="Building points" n={used.build} of={most.build} />}
+              {mission && <Meter name="Weapons" n={used.weapons.reduce((a, b) => a + b, 0)} of={most.weapons} />}
+            </div>
+            <Bar side={1} count={s.usage.attacker.soldiers} of={cap('attacker')} limit />
           </div>
           <div className="tools">
-            <select aria-label="Map" value={s.map} onChange={(e) => game.setMap(e.target.value as MapId)}>
-              {MAPS.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
-            </select>
+            {!mission && (
+              <>
+                <select aria-label="Map" title={MAPS.find((m) => m.id === s.map)?.note} value={s.map} onChange={(e) => game.setMap(e.target.value as MapId)}>
+                  {MAPS.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+                </select>
+                <Look s={s} />
+              </>
+            )}
+            <button onClick={() => game.setDialog('missions')}>Missions</button>
             <button onClick={() => game.setDialog('share')}>Share</button>
             <button onClick={() => game.setDialog('load')}>Load</button>
             <button aria-label="How to play" onClick={() => game.setDialog('help')}>?</button>
@@ -126,7 +162,7 @@ function Planning({ s, hud }: { s: State; hud: Hud }) {
 }
 
 const same = (a: Tool, b: Tool) => a.kind === b.kind && ('id' in a ? a.id : 0) === ('id' in b ? b.id : 0);
-const STRUCT_COLORS: Record<number, string> = { 1: '#8a5f36', 2: '#7a7f86', 3: '#6b4526', 4: '#a2a5a9', 5: '#1f4a70', 6: '#a87c4d', 9: '#c0b394' };
+const STRUCT_COLORS: Record<number, string> = { 1: '#8a5f36', 2: '#7a7f86', 3: '#6b4526', 4: '#a2a5a9', 5: '#1f4a70', 6: '#a87c4d', 9: '#c0b394', 10: '#15110d', 11: '#6e4a28', 12: '#c08a4c' };
 
 function Palette({ s }: { s: State }) {
   const { side, usage, tool } = s;
@@ -142,7 +178,9 @@ function Palette({ s }: { s: State }) {
 
   return (
     <aside className="side">
-      <Seg name="Side" options={[['defender', 'Defenders'], ['attacker', 'Attackers']]} value={side} pick={(v) => game.setSide(v)} />
+      {s.mission
+        ? <Brief m={s.mission} best={s.stars[s.mission.id] ?? 0} />
+        : <Seg name="Side" options={[['defender', 'Defenders'], ['attacker', 'Attackers']]} value={side} pick={(v) => game.setSide(v)} />}
       <div className="row">
         <button className="slim" aria-pressed={tool.kind === 'move'} onClick={() => game.setTool({ kind: 'move' })}>Move</button>
         <button className="slim" aria-pressed={tool.kind === 'erase'} onClick={() => game.setTool({ kind: 'erase' })}>Erase</button>
@@ -159,11 +197,11 @@ function Palette({ s }: { s: State }) {
       )}
       {tool.kind === 'squad' && <Seg name="Soldiers per click" options={[[10, '10'], [100, '100'], [500, '500'], [1000, '1,000']]} value={s.amount} pick={(v) => game.setAmount(v)} />}
 
-      {s.picked && <Chosen kinds={s.picked} />}
+      {s.picked && <Chosen kinds={s.picked} side={side} order={s.order} />}
 
       <section>
         <h2>Add soldiers</h2>
-        {SOLDIERS.map((u) => pick({ kind: 'squad', id: u.id }, u.name, u.note, num(usage[side].kinds[u.id]), <Sign type={u.id} />))}
+        {SOLDIERS.map((u) => pick({ kind: 'squad', id: u.id }, u.name, u.note, <>{(s.prices || s.mission) && <em>{u.price} gold</em>}{num(usage[side].kinds[u.id])}</>, <Sign type={u.id} />))}
       </section>
       {side === 'defender' && (
         <section>
@@ -190,12 +228,28 @@ function Palette({ s }: { s: State }) {
         <input type="checkbox" checked={s.strict} onChange={(e) => game.setStrict(e.target.checked)} />
         <span><b>Strict wall blocking</b><small>{s.strict ? 'Walls stop every shot from below.' : 'Trebuchets can shoot over wood walls.'}</small></span>
       </label>
+      {!s.mission && (
+        <label className="switch">
+          <input type="checkbox" checked={s.prices} onChange={(e) => game.setPrices(e.target.checked)} />
+          <span><b>Soldiers cost gold</b><small>{s.prices ? `Each side may spend ${num(GOLD_LIMIT)}.` : 'Any mix of soldiers is fine.'}</small></span>
+        </label>
+      )}
     </aside>
   );
 }
 
+/** The mission being played: what to do and what to earn. */
+const Brief = ({ m, best }: { m: Mission; best: number }) => (
+  <section className="brief">
+    <header><h1>{m.name}</h1><Stars n={best} /></header>
+    <p>{m.text}</p>
+    <ul>{m.stars.map((x) => <li key={x.text}>{x.text}</li>)}</ul>
+    <button onClick={() => game.leaveMission()}>Leave the mission</button>
+  </section>
+);
+
 /** The troops picked up with the Move tool. */
-function Chosen({ kinds }: { kinds: number[] }) {
+function Chosen({ kinds, side, order }: { kinds: number[]; side: Role; order: number }) {
   const list = kinds.map((n, id) => ({ n, id })).filter((k) => k.n);
   const soldiers = list.some((k) => UNITS[k.id].soldier);
   return (
@@ -204,6 +258,11 @@ function Chosen({ kinds }: { kinds: number[] }) {
       {list.map((k) => <p key={k.id}><span>{UNITS[k.id].name}</span><b>{num(k.n)}</b></p>)}
       {soldiers && (
         <>
+          <h2>Their order</h2>
+          <div className="orders">
+            {ORDERS[side].map((o) => <button key={o.id} title={o.note} aria-pressed={order === o.id} onClick={() => game.giveOrder(o.id)}>{o.name}</button>)}
+          </div>
+          <p className="note">{ORDERS[side].find((o) => o.id === order)?.note ?? 'They have different orders.'}</p>
           <h2>Change them to</h2>
           <div className="signs">
             {KINDS.map((id) => <button key={id} title={UNITS[id].name} aria-label={UNITS[id].name} disabled={list.length === 1 && list[0].id === id} onClick={() => game.turnPicked(id)}><Sign type={id} /></button>)}
@@ -222,6 +281,7 @@ function Chosen({ kinds }: { kinds: number[] }) {
 function Fighting({ s, hud }: { s: State; hud: Hud }) {
   const [who, setWho] = useState(true);
   const over = hud.phase === 'over';
+  if (s.clean && !over) return <button className="back" onClick={() => game.setClean(false)}>Show the buttons (H)</button>;
   return (
     <div className="over">
       {who && (
@@ -241,7 +301,7 @@ function Fighting({ s, hud }: { s: State; hud: Hud }) {
           <div className="bars">
             <Bar side={0} count={hud.count[0]} of={hud.start[0]} />
             <div className="time">
-              <b>{clock(Math.max(0, BATTLE_SECONDS - hud.seconds))}</b>
+              <b>{clock(Math.max(0, hud.length - hud.seconds))}</b>
               {hud.capture > 0 && !over && <span>Keep {Math.round(hud.capture * 100)}% taken</span>}
             </div>
             <Bar side={1} count={hud.count[1]} of={hud.start[1]} />
@@ -256,13 +316,18 @@ function Fighting({ s, hud }: { s: State; hud: Hud }) {
             ? <button onClick={() => (s.closed ? game.close(false) : game.again(false))}>{s.closed ? 'Show the result' : 'Fight again'}</button>
             : (
               <div className="seg" role="group" aria-label="Speed">
-                {[0, 1, 2, 4].map((v) => <button key={v} aria-pressed={hud.speed === v} onClick={() => game.view?.setSpeed(v)}>{v ? `${v}x` : 'Pause'}</button>)}
+                {([[0, 'Pause'], [0.25, '¼x'], [0.5, '½x'], [1, '1x'], [2, '2x'], [4, '4x']] as const).map(([v, label]) => (
+                  <button key={v} aria-pressed={hud.speed === v} onClick={() => game.view?.setSpeed(v)}>{label}</button>
+                ))}
               </div>
             )}
           <div className="seg" role="group" aria-label="Camera">
             <button aria-pressed={hud.auto} onClick={() => game.view?.setAuto()}>Auto camera</button>
             <Views list={[['field', 'Whole field'], ['walls', 'Walls'], ['fight', 'The fight']]} />
           </div>
+          {!game.counted && <Look s={s} />}
+          <button aria-pressed={hud.filming} onClick={() => game.film()}>{hud.filming ? 'Stop and save video' : 'Record video'}</button>
+          {!over && <button onClick={() => game.setClean(true)}>Hide buttons (H)</button>}
           {!who && <button onClick={() => setWho(true)}>Who is who</button>}
           <Extras s={s} hud={hud} />
         </footer>
@@ -274,10 +339,20 @@ function Fighting({ s, hud }: { s: State; hud: Hud }) {
 }
 
 function Result({ s, r }: { s: State; r: NonNullable<Hud['result']> }) {
+  const mission = game.counted;
+  const won = mission !== null && r.winner === mission.role;
   return (
     <section className="end" role="dialog" aria-label="Result">
       <h1>{r.winner === 'defender' ? 'The castle held' : 'The castle fell'}</h1>
       <p>{r.reason} It took {clock(r.seconds)}.</p>
+      {mission && (
+        <div className="earned">
+          <h2>{mission.name}</h2>
+          {won
+            ? <ul>{mission.stars.map((x) => <li key={x.text} className={x.ok(r) ? 'yes' : ''}>{x.text}</li>)}</ul>
+            : <p>No stars this time. Change your plan and try again.</p>}
+        </div>
+      )}
       <div className="split">
         {([0, 1] as const).map((side) => (
           <div key={side}>
@@ -347,6 +422,23 @@ function ShareDialog({ s }: { s: State }) {
   );
 }
 
+function MissionsDialog({ s }: { s: State }) {
+  const total = MISSIONS.reduce((n, m) => n + (s.stars[m.id] ?? 0), 0);
+  return (
+    <Window title="Missions">
+      <p className="note">You get a set number of soldiers, gold and weapons, and the enemy is already there. {total} of {MISSIONS.length * 3} stars so far.</p>
+      <div className="missions">
+        {MISSIONS.map((m) => (
+          <button key={m.id} aria-pressed={s.mission?.id === m.id} onClick={() => game.startMission(m)}>
+            <span><b>{m.name}</b><Stars n={s.stars[m.id] ?? 0} /></span>
+            <small>{m.role === 'defender' ? 'Defend' : 'Attack'} with {num(m.soldiers)}. {m.text}</small>
+          </button>
+        ))}
+      </div>
+    </Window>
+  );
+}
+
 function LoadDialog({ s }: { s: State }) {
   const [text, setText] = useState('');
   return (
@@ -363,9 +455,26 @@ const HelpDialog = () => (
     <ul>
       <li>Set up the castle and the army, up to {num(SOLDIER_LIMIT)} soldiers each, then press <b>Start battle</b>.</li>
       <li>The attackers win by holding the gold ring round the keep for ten seconds, or by beating every defender.</li>
-      <li>The castle wins by lasting ten minutes, or by beating every attacker.</li>
+      <li>The castle wins by lasting until the clock runs out, or by beating every attacker.</li>
       <li>Walls stop shots. Archers and weapons on a wall or tower can shoot out over it.</li>
       <li>Rivers, ponds and moats need a bridge. Fords can be walked, slowly.</li>
+      <li>From high ground archers shoot further and soldiers hit harder. Walking uphill is slow.</li>
+      <li>Squads that lose too many men run away for a while, then come back. Spartans are the steadiest, Elves the least. Troops on walls never run.</li>
+    </ul>
+    <h2>Soldiers and orders</h2>
+    <ul>
+      <li>Soldiers cost gold, so 10,000 of the best is too much. You can turn prices off at the bottom of the side panel.</li>
+      <li>Pick troops up and give them an order: wait, go round the north or south, attack after a breach, hold their spot, or charge out.</li>
+    </ul>
+    <h2>Traps and the drawbridge</h2>
+    <ul>
+      <li>Tar slows attackers down, and your arrows set it on fire while they stand in it. It burns once.</li>
+      <li>Barricades slow attackers and stop a charge. A drawbridge goes up when enemies come near, until they hack it loose.</li>
+    </ul>
+    <h2>Watching</h2>
+    <ul>
+      <li>H hides the buttons during a battle. ¼x and ½x are slow motion.</li>
+      <li>Record video saves what you see, with sound, without the buttons.</li>
     </ul>
     <h2>Moving troops</h2>
     <ul>

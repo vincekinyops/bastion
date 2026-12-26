@@ -9,7 +9,7 @@ import type { Land } from './land';
 import { arrow, bolt } from './models';
 import { banners } from './textures';
 
-const MAX_PUFFS = 3500;
+const MAX_PUFFS = 6000;
 
 interface Puff {
   x: number; y: number; z: number; vx: number; vy: number; vz: number;
@@ -20,6 +20,8 @@ interface Puff {
 /** Soft round sprites for smoke, dust, fire and sparks. */
 export class Puffs {
   readonly scale = { value: 800 };
+  /** Smoke and dust are darker at night. Fire is not. */
+  readonly shade = { value: 1 };
   private list: Puff[] = [];
   private readonly geo = new BufferGeometry();
   private readonly pos = new Float32Array(MAX_PUFFS * 3);
@@ -31,7 +33,7 @@ export class Puffs {
     this.geo.setAttribute('aColor', new BufferAttribute(this.col, 4).setUsage(DynamicDrawUsage));
     this.geo.setAttribute('aInfo', new BufferAttribute(this.info, 2).setUsage(DynamicDrawUsage));
     const material = new ShaderMaterial({
-      uniforms: { uScale: this.scale },
+      uniforms: { uScale: this.scale, uShade: this.shade },
       vertexShader: /* glsl */ `
         attribute vec4 aColor;
         attribute vec2 aInfo;
@@ -46,13 +48,14 @@ export class Puffs {
           vGlow = aInfo.y;
         }`,
       fragmentShader: /* glsl */ `
+        uniform float uShade;
         varying vec4 vC;
         varying float vGlow;
         void main() {
           float r = length(gl_PointCoord - 0.5) * 2.0;
           float a = (1.0 - smoothstep(0.15, 1.0, r)) * vC.a;
           if (a < 0.004) discard;
-          gl_FragColor = vec4(vC.rgb * a, a * (1.0 - vGlow));
+          gl_FragColor = vec4(vC.rgb * a * mix(uShade, 1.0, vGlow), a * (1.0 - vGlow));
         }`,
       transparent: true, depthWrite: false, premultipliedAlpha: true,
     });
@@ -141,6 +144,8 @@ const vary = (id: number, k: number) => {
 };
 
 export class Missiles {
+  /** At night every arrow burns. */
+  night = false;
   private readonly arrows: Copies;
   private readonly bolts: Copies;
   private readonly rocks: Copies;
@@ -189,11 +194,12 @@ export class Missiles {
       const look = shots[k + 4] as Shot;
       const id = shots[k + 7];
       if (look === Shot.Arrow || look === Shot.FireArrow) {
+        const lit = this.night || look === Shot.FireArrow;
         for (let a = 0; a < VOLLEY; a++) {
           const g = Math.min(1, Math.max(0, gone + (vary(id, a) - 0.5) * 0.1));
           const p = this.at(shots, k, g, (vary(id, a + 20) - 0.5) * 1.5, (vary(id, a + 40) - 0.5) * 1.5);
-          this.arrows.add(p.x, p.y + vary(id, a + 60) * 0.35, p.z, 1, 1, 1, [p.pitch, p.yaw, 0], look === Shot.FireArrow ? flame : undefined);
-          if (look === Shot.FireArrow && a % 3 === 0 && Math.random() < step * 22) this.puffs.add({ x: p.x, y: p.y, z: p.z, life: 0.22, size: 0.3, grow: -0.6, r: 1, g: 0.5, b: 0.12, a: 0.9, glow: 1 });
+          this.arrows.add(p.x, p.y + vary(id, a + 60) * 0.35, p.z, 1, 1, 1, [p.pitch, p.yaw, 0], lit ? flame : undefined);
+          if (lit && a % 3 === 0 && Math.random() < step * (look === Shot.FireArrow ? 22 : 9)) this.puffs.add({ x: p.x, y: p.y, z: p.z, life: 0.22, size: 0.3, grow: -0.6, r: 1, g: 0.5, b: 0.12, a: 0.9, glow: 1 });
         }
       } else {
         const p = this.at(shots, k, gone, 0, 0);
@@ -202,6 +208,7 @@ export class Missiles {
           const big = look === Shot.Boulder;
           const size = big ? 1.05 : 0.6;
           this.rocks.add(p.x, p.y, p.z, size, size, size, [gone * 9, id, gone * 5]);
+          if (this.night && Math.random() < step * 30) this.puffs.fire(p.x, p.y, p.z, 1, 0.2, size * 1.1);
           if (Math.random() < step * (big ? 45 : 22)) this.puffs.add({ x: p.x, y: p.y, z: p.z, life: big ? 1.3 : 0.7, size: size * 0.6, grow: 0.5, r: 0.5, g: 0.47, b: 0.43, a: 0.3 });
         }
       }
@@ -221,7 +228,7 @@ export class Missiles {
         const id = was[k + 7];
         const p = this.at(was, k, 1, (vary(id, a + 20) - 0.5) * 1.5, (vary(id, a + 40) - 0.5) * 1.5);
         const y = this.land.roofAt(p.x, p.z);
-        if (y < -0.3) continue;
+        if (y < this.land.waterAt(p.x, p.z) - 0.1) continue;
         this.stuck.set(this.stuckAt, p.x, y + 0.17, p.z, 1, 1, 1, [0.75 + vary(id, a) * 0.5, p.yaw, 0]);
         this.stuckAt = (this.stuckAt + 1) % MAX_STUCK;
         this.stuckN = Math.min(MAX_STUCK, this.stuckN + 1);

@@ -2,7 +2,7 @@ import { Group, Mesh, MeshLambertMaterial, type Object3D } from 'three';
 import { BLOCKS, MAP_W, U, UNITS } from '../sim/config';
 import { ENT_STRIDE } from '../sim/engine';
 import type { Puffs } from './effects';
-import { TOP, type Land } from './land';
+import type { Land } from './land';
 import { engine, type EngineModel } from './models';
 
 interface Item {
@@ -74,7 +74,7 @@ export class Engines {
       const state = bits & 7;
       const s = this.struct[Math.floor(z) * MAP_W + Math.floor(x)];
       const high = (bits & 16) !== 0 && BLOCKS[s] === 1;
-      const y = high ? TOP[s] : Math.max(-0.12, this.land.floorAt(x, z));
+      const y = high ? this.land.roofAt(x, z) : Math.max(this.land.waterAt(x, z) + 0.08, this.land.floorAt(x, z));
       e.body.position.set(x, y, z);
       e.body.scale.setScalar(high ? 0.78 : 1);
       const want = Math.atan2(cur[o + 2], cur[o + 3]);

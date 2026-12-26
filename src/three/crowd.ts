@@ -296,8 +296,9 @@ export class Crowd {
 
   private feet(x: number, z: number, cx: number, cz: number, high: boolean) {
     if (!high) return this.land.floorAt(x, z);
-    const s = this.struct[Math.floor(cz) * MAP_W + Math.floor(cx)];
-    return BLOCKS[s] ? TOP[s] : this.land.floorAt(x, z);
+    const t = Math.floor(cz) * MAP_W + Math.floor(cx);
+    const s = this.struct[t];
+    return BLOCKS[s] ? this.land.hill[t] + TOP[s] : this.land.floorAt(x, z);
   }
 
   /** `dt` is real seconds, `pace` the battle speed (0 when paused). */
@@ -326,7 +327,8 @@ export class Crowd {
       const burning = (bits & 8) !== 0 ? 0.35 : 0;
       const heading = Math.atan2(cur[o + 2], cur[o + 3]);
       const fighting = state === 2;
-      const loose = fighting && type !== 1;
+      const fleeing = state === 4;
+      const loose = (fighting && type !== 1) || fleeing;
       // Nobody runs much faster than their squad, but stragglers may catch up.
       const quick = (UNITS[type].speed * 1.35 + 0.5) * this.hurry;
 
@@ -375,7 +377,8 @@ export class Crowd {
         const list = ax * ax + ay * ay + az * az < near2 ? this.near : this.far;
         list[type].push(x, y, z, this.head[s], this.stride[s], this.walk[s], this.act[s], this.fall[s], side, this.seed[s], this.dead[s] ? 0 : burning, HEIGHT * (0.93 + 0.14 * this.seed[s]));
       }
-      if (alive > 0 && q % 5 === 2) {
+      // Whoever runs away drops the flag.
+      if (alive > 0 && q % 5 === 2 && !fleeing) {
         const s = q * SQUAD_SIZE;
         this.banners.push(cx, this.dead[s] ? this.feet(cx, cz, cx, cz, high) : this.y[s], cz, type, side === DEF ? 0 : 1, heading);
       }

@@ -1,6 +1,6 @@
 import {
   ATTACK_MAX_X, BLOCKS, BUILD_LIMIT, DEFEND_MIN_X, G, KEEP, MAP_H, MAP_W, MAPS, S, SOLDIER_LIMIT, SQUAD_SIZE,
-  STRUCT_COST, TILES, U, UNITS, type MapId, type Role,
+  ORDERS, STRUCT_COST, TILES, U, UNITS, kindOf, orderOf, type MapId, type Role,
 } from './config';
 import { isLand, standable, terrainOf } from './terrain';
 
@@ -12,7 +12,7 @@ export interface Blueprint {
   name: string;
   /** structure, first tile, how many in a row, … */
   tiles: number[];
-  /** soldier type, tile, … (each pair is one squad) */
+  /** soldier type with its order (see `squadOf`), tile, … (each pair is one squad) */
   squads: number[];
   /** weapon type, tile, … */
   weapons: number[];
@@ -62,6 +62,8 @@ export interface Usage {
   soldiers: number;
   /** Soldiers of each kind. */
   kinds: number[];
+  /** What the soldiers cost. */
+  gold: number;
   build: number;
   weapons: number[];
 }
@@ -72,8 +74,13 @@ export function usageOf(d: Draft): Usage {
   const weapons = new Array<number>(UNITS.length).fill(0);
   for (let i = 0; i < d.weapons.length; i += 2) weapons[d.weapons[i]]++;
   const kinds = new Array<number>(UNITS.length).fill(0);
-  for (let i = 0; i < d.squads.length; i += 2) kinds[d.squads[i]] += SQUAD_SIZE;
-  return { soldiers: (d.squads.length / 2) * SQUAD_SIZE, kinds, build, weapons };
+  let gold = 0;
+  for (let i = 0; i < d.squads.length; i += 2) {
+    const kind = kindOf(d.squads[i]);
+    kinds[kind] += SQUAD_SIZE;
+    gold += UNITS[kind].price * SQUAD_SIZE;
+  }
+  return { soldiers: (d.squads.length / 2) * SQUAD_SIZE, kinds, gold, build, weapons };
 }
 
 export const inZone = (role: Role, tile: number) =>
@@ -88,7 +95,7 @@ export function nearKeep(tile: number): boolean {
 export function canBuild(d: Draft, s: number, tile: number): boolean {
   if (d.role !== 'defender' || !inZone('defender', tile) || nearKeep(tile)) return false;
   const g = terrainOf(d.map)[tile];
-  if (s === S.BRIDGE) return g !== G.SPAN;
+  if (s === S.BRIDGE || s === S.DRAW) return g !== G.SPAN && g !== G.ROCK;
   return isLand(g);
 }
 
@@ -146,7 +153,8 @@ export function checkBlueprint(raw: unknown): { ok: true; bp: Blueprint } | { ok
   }
   const room = new Uint8Array(TILES);
   for (let i = 0; i < d.squads.length; i += 2) {
-    const [type, tile] = [d.squads[i], d.squads[i + 1]];
+    const [type, tile] = [kindOf(d.squads[i]), d.squads[i + 1]];
+    if (!ORDERS[bp.role].some((o) => o.id === orderOf(d.squads[i]))) return no('The blueprint has an order this side does not know.');
     if (!UNITS[type]?.soldier || tile >= TILES || !canStand(d, tile)) return no('The blueprint has soldiers where they cannot stand.');
     if (++room[tile] > tileRoom(d.struct[tile])) return no('The blueprint has too many squads on one tile.');
   }
@@ -170,6 +178,7 @@ export function checkBlueprint(raw: unknown): { ok: true; bp: Blueprint } | { ok
 
 /** The tiles a block of squads would take around a point, nearest first. */
 export function squadTiles(d: Draft, unit: number, cx: number, cy: number, soldiers: number): number[] {
+  if (soldiers < SQUAD_SIZE) return [];
   const left = Math.floor((SOLDIER_LIMIT - (d.squads.length / 2) * SQUAD_SIZE) / SQUAD_SIZE);
   const want = Math.min(Math.ceil(soldiers / SQUAD_SIZE), left);
   if (want <= 0) return [];
@@ -218,8 +227,8 @@ export function addWeapon(d: Draft, w: number, tile: number): string | null {
 }
 
 /** Builds as many of these tiles as the points allow. Returns false when the points ran out. */
-export function addStructs(d: Draft, s: number, tiles: number[]): boolean {
-  let left = BUILD_LIMIT - usageOf(d).build;
+export function addStructs(d: Draft, s: number, tiles: number[], limit = BUILD_LIMIT): boolean {
+  let left = limit - usageOf(d).build;
   let enough = true;
   for (const t of tiles) {
     if (d.struct[t] === s || !canBuild(d, s, t)) continue;
@@ -265,7 +274,7 @@ export interface Picked {
   weapons: number[];
 }
 
-/** The weapon on this tile, or up to `soldiers` of one kind standing together, nearest first. */
+/** The weapon on this tile, or up to `soldiers` of one kind and order standing together, nearest first. */
 export function pickAt(d: Draft, tile: number, soldiers: number): Picked | null {
   for (let i = 0; i < d.weapons.length; i += 2) if (d.weapons[i + 1] === tile) return { squads: [], weapons: [i] };
   let kind = -1;
@@ -355,7 +364,7 @@ export function shifted(d: Draft, p: Picked, dx: number, dy: number, climbs: boo
     for (let k = 0; k < p.squads.length; k++) {
       if (squads[k] >= 0) continue;
       const i = p.squads[k];
-      const up = climbs || d.squads[i] === U.ELF;
+      const up = climbs || kindOf(d.squads[i]) === U.ELF;
       const t = near(d.squads[i + 1], (tile) => {
         const wall = BLOCKS[d.struct[tile]] === 1;
         return (!wall || up) && room[tile] < (pass === 1 && !wall ? 1 : tileRoom(d.struct[tile])) && canStand(d, tile);

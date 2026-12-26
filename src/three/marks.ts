@@ -2,7 +2,7 @@
 import { Color, MeshBasicMaterial, PlaneGeometry, type Object3D } from 'three';
 import { ATTACK_MAX_X, BLOCKS, DEFEND_MIN_X, KEEP, MAP_H, MAP_W } from '../sim/config';
 import { Copies } from './kit';
-import { TOP, WATER_Y, type Land } from './land';
+import type { Land } from './land';
 
 export interface Patch {
   tiles: number[];
@@ -37,10 +37,9 @@ export class Marks {
 
   /** High enough to clear the bumps in the ground under one tile. */
   private level(x: number, z: number): number {
-    const s = this.struct[z * MAP_W + x];
-    if (BLOCKS[s]) return TOP[s] + 0.05;
     const { land } = this;
-    return Math.max(WATER_Y, land.floorAt(x + 0.5, z + 0.5), land.heightAt(x, z), land.heightAt(x + 1, z), land.heightAt(x, z + 1), land.heightAt(x + 1, z + 1)) + 0.05;
+    if (BLOCKS[this.struct[z * MAP_W + x]]) return land.roofAt(x + 0.5, z + 0.5) + 0.05;
+    return Math.max(land.waterAt(x + 0.5, z + 0.5), land.floorAt(x + 0.5, z + 0.5), land.heightAt(x, z), land.heightAt(x + 1, z), land.heightAt(x, z + 1), land.heightAt(x + 1, z + 1)) + 0.05;
   }
 
   show(patches: Patch[], ring: Ring | null) {
@@ -67,7 +66,7 @@ export class Marks {
       const px = x + Math.cos(a) * r;
       const pz = z + Math.sin(a) * r;
       if (px < 0 || pz < 0 || px >= MAP_W || pz >= MAP_H) continue;
-      to.add(px, Math.max(WATER_Y, this.land.roofAt(px, pz)) + 0.08, pz, 0.13, 1, ((Math.PI * 2 * r) / n) * 0.7, [0, -a, 0], c);
+      to.add(px, Math.max(this.land.waterAt(px, pz), this.land.roofAt(px, pz)) + 0.08, pz, 0.13, 1, ((Math.PI * 2 * r) / n) * 0.7, [0, -a, 0], c);
     }
   }
 
@@ -77,7 +76,7 @@ export class Marks {
     for (const [x, color] of [[ATTACK_MAX_X, 0xef7a5c], [DEFEND_MIN_X - 0.12, 0x6fb2ee]] as const) {
       const c = new Color(color);
       for (let z = 0; z < MAP_H; z++) {
-        const y = Math.max(WATER_Y, this.land.floorAt(x, z + 0.5), this.land.heightAt(x, z), this.land.heightAt(x, z + 1));
+        const y = Math.max(this.land.waterAt(x, z + 0.5), this.land.floorAt(x, z + 0.5), this.land.heightAt(x, z), this.land.heightAt(x, z + 1));
         this.borders.add(x, y + 0.07, z + 0.5, 0.16, 1, 0.66, [0, 0, 0], c);
       }
     }
